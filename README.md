@@ -1,5 +1,8 @@
 # muxt
 
+[![Latest GitHub release](https://img.shields.io/github/v/release/shellrow/muxt)](https://github.com/shellrow/muxt/releases/latest)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+
 A native terminal workspace with tabs, split panes, SSH, and SFTP. Keep local
 shells, remote sessions, and file operations in one desktop application.
 Built with Rust and [GUIC](https://github.com/foctal/guic).
