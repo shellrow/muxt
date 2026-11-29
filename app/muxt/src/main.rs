@@ -7443,60 +7443,42 @@ impl TerminalWorkspace {
             let mut profiles = div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_2()
                 .child(Label::new("Profiles"));
             for profile in &self.ssh_profiles {
-                let profile_id = profile.id.clone();
+                let summary = div()
+                    .debug_selector({
+                        let id = profile.id.clone();
+                        move || format!("settings-profile-summary-{id}")
+                    })
+                    .child(Label::new(format!(
+                        "{}{} · {}",
+                        profile.icon.as_deref().unwrap_or(""),
+                        profile.label,
+                        profile.destination()
+                    )));
+                let actions = [
+                    ("Edit", "profile.edit"),
+                    ("↑", "profile.move_up"),
+                    ("↓", "profile.move_down"),
+                    ("Duplicate", "profile.duplicate"),
+                    ("Style", "profile.cycle_style"),
+                    ("Notify", "profile.notifications"),
+                    ("Reconnect", "profile.reconnect"),
+                    ("Keepalive", "profile.keepalive"),
+                    ("Startup", "profile.startup"),
+                    ("Delete", "profile.delete"),
+                ];
                 profiles = profiles.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(div().flex_1().min_w_0().child(Label::new(format!(
-                            "{}{} · {}",
-                            profile.icon.as_deref().unwrap_or(""),
-                            profile.label,
-                            profile.destination()
-                        ))))
-                        .child(operation_button("Edit", "profile.edit", profile_id.clone()))
-                        .child(operation_button("↑", "profile.move_up", profile_id.clone()))
-                        .child(operation_button(
-                            "↓",
-                            "profile.move_down",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Duplicate",
-                            "profile.duplicate",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Style",
-                            "profile.cycle_style",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Notify",
-                            "profile.notifications",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Reconnect",
-                            "profile.reconnect",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Keepalive",
-                            "profile.keepalive",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Startup",
-                            "profile.startup",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button("Delete", "profile.delete", profile_id)),
+                    div().flex().flex_col().gap_1().child(summary).child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(actions.into_iter().map(|(label, operation)| {
+                                operation_button(label, operation, profile.id.clone())
+                            })),
+                    ),
                 );
             }
             profiles = profiles.child(operation_button(
@@ -12132,9 +12114,10 @@ mod tests {
             this.ssh_profiles = ["first", "second"]
                 .into_iter()
                 .map(|id| {
-                    serde_json::from_value(
-                        serde_json::json!({"id": id, "label": "Test profile", "host": "localhost"}),
-                    )
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "label": "Production application server",
+                        "user": "operator", "host": "application-server-01.internal.example.com"
+                    }))
                     .expect("profile")
                 })
                 .collect();
@@ -12157,13 +12140,41 @@ mod tests {
         }
         workspace.update(cx, |this, cx| {
             this.info_dialog = Some(InfoDialog::Settings);
+            this.settings_query = "profiles".into();
             cx.notify();
         });
-        for (width, height) in [(480.0, 360.0), (800.0, 600.0), (1440.0, 900.0)] {
+        for (width, height) in [
+            (360.0, 640.0),
+            (480.0, 360.0),
+            (800.0, 600.0),
+            (1440.0, 900.0),
+        ] {
             cx.simulate_resize(size(px(width), px(height)));
             let card = cx.debug_bounds("guic-dialog-card").expect("settings card");
             assert!(card.left() >= px(0.0) && card.right() <= px(width));
             assert!(card.top() >= px(0.0) && card.bottom() <= px(height));
+            let summary = cx
+                .debug_bounds("settings-profile-summary-first")
+                .expect("profile summary");
+            let edit = cx
+                .debug_bounds("guic-button-settings-profile.edit-first-Edit")
+                .expect("edit button");
+            let delete = cx
+                .debug_bounds("guic-button-settings-profile.delete-first-Delete")
+                .expect("delete button");
+            let next = cx
+                .debug_bounds("settings-profile-summary-second")
+                .expect("second profile");
+            assert!(
+                summary.size.width >= card.size.width * 0.8,
+                "summary must use the dialog width"
+            );
+            assert!(summary.bottom() <= edit.top());
+            assert!(
+                delete.top() > edit.top(),
+                "actions should wrap within the dialog"
+            );
+            assert!(delete.right() <= card.right() && delete.bottom() <= next.top());
         }
         workspace.update(cx, |this, _| this.terminate_all_sessions());
     }
