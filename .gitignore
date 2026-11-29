@@ -2,6 +2,7 @@
 /target/
 /debug/
 *.pdb
+/app/muxt/.guic-signing.*
 
 # Editor and operating-system artifacts
 **/*.rs.bk
