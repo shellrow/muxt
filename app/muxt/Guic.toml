@@ -22,8 +22,8 @@ code-signing = "off"
 notarization = "off"
 
 [backend.cargo-packager]
+# Registered Partner Center publisher display name and MSIX publisher.
 publisher = "Foctal"
-# Local MSIX identity. The Store workflow applies the registered product identity.
 msix-publisher = "CN=9AFE89F1-7584-4DF8-95AD-66CFCE94E1C0"
 category = "DeveloperTool"
 license-file = "../../LICENSE"

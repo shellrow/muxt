@@ -67,12 +67,10 @@ function New-StorePackage {
         $manifest.Load($path)
         $identity = $manifest.Package.Identity
         $identity.SetAttribute('Name', $IdentityName)
-        $identity.SetAttribute('Publisher', $env:MUXT_STORE_PUBLISHER)
         $identity.SetAttribute('Version', $Version)
         $displayName = 'Muxt'
         $manifest.Package.Properties.DisplayName = $displayName
         $manifest.Package.Applications.Application.VisualElements.SetAttribute('DisplayName', $displayName)
-        $manifest.Package.Properties.PublisherDisplayName = $env:MUXT_STORE_PUBLISHER_DISPLAY_NAME
         $manifest.Save($path)
 
         $name = "muxt-$($Report.version)-x64-store.msix"
@@ -94,12 +92,8 @@ if ($Store) {
     $storeIdentityName = 'Foctal.Muxt'
     # Store versions require a positive major component and reserve revision zero.
     $storeVersion = '1.0.0.0'
-    if ([string]::IsNullOrWhiteSpace($env:MUXT_STORE_PUBLISHER) -or
-        [string]::IsNullOrWhiteSpace($env:MUXT_STORE_PUBLISHER_DISPLAY_NAME)) {
-        throw 'Set MUXT_STORE_PUBLISHER and MUXT_STORE_PUBLISHER_DISPLAY_NAME from Partner Center Product identity.'
-    }
     if (!$Inspect) { Get-Command makeappx.exe -ErrorAction Stop | Out-Null }
-    Write-Host "Store identity: $storeIdentityName | $env:MUXT_STORE_PUBLISHER | $env:MUXT_STORE_PUBLISHER_DISPLAY_NAME | $storeVersion | x64"
+    Write-Host "Store identity: $storeIdentityName | $storeVersion | x64"
 }
 
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
