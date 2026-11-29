@@ -41,7 +41,7 @@ function Invoke-MakeAppx {
 }
 
 function New-StorePackage {
-    param($Report, [string]$Version)
+    param($Report, [string]$Version, [string]$IdentityName)
     $packages = @($Report.outputs | Where-Object { $_.format -eq 'msix' })
     if (!$Report.complete -or $Report.target -ne 'x86_64-pc-windows-msvc' -or $packages.Count -ne 1) {
         throw 'Expected one MSIX from a completed x64 build.'
@@ -66,9 +66,12 @@ function New-StorePackage {
         $manifest = New-Object System.Xml.XmlDocument
         $manifest.Load($path)
         $identity = $manifest.Package.Identity
-        $identity.SetAttribute('Name', $env:MUXT_STORE_IDENTITY)
+        $identity.SetAttribute('Name', $IdentityName)
         $identity.SetAttribute('Publisher', $env:MUXT_STORE_PUBLISHER)
         $identity.SetAttribute('Version', $Version)
+        $displayName = 'Muxt'
+        $manifest.Package.Properties.DisplayName = $displayName
+        $manifest.Package.Applications.Application.VisualElements.SetAttribute('DisplayName', $displayName)
         $manifest.Package.Properties.PublisherDisplayName = $env:MUXT_STORE_PUBLISHER_DISPLAY_NAME
         $manifest.Save($path)
 
@@ -88,15 +91,15 @@ if ($Store) {
         ($Formats -and ($Formats -join ',') -ne 'msix')) { throw '-Store requires x64 and MSIX.' }
     $Target = 'x86_64-pc-windows-msvc'
     $Formats = @('msix')
+    $storeIdentityName = 'Foctal.Muxt'
     # Store versions require a positive major component and reserve revision zero.
     $storeVersion = '1.0.0.0'
-    if ($env:MUXT_STORE_IDENTITY -notmatch '^[a-zA-Z0-9.-]{3,50}$' -or
-        [string]::IsNullOrWhiteSpace($env:MUXT_STORE_PUBLISHER) -or
+    if ([string]::IsNullOrWhiteSpace($env:MUXT_STORE_PUBLISHER) -or
         [string]::IsNullOrWhiteSpace($env:MUXT_STORE_PUBLISHER_DISPLAY_NAME)) {
-        throw 'Set MUXT_STORE_IDENTITY, MUXT_STORE_PUBLISHER and MUXT_STORE_PUBLISHER_DISPLAY_NAME from Partner Center Product identity.'
+        throw 'Set MUXT_STORE_PUBLISHER and MUXT_STORE_PUBLISHER_DISPLAY_NAME from Partner Center Product identity.'
     }
     if (!$Inspect) { Get-Command makeappx.exe -ErrorAction Stop | Out-Null }
-    Write-Host "Store identity: $env:MUXT_STORE_IDENTITY | $env:MUXT_STORE_PUBLISHER | $env:MUXT_STORE_PUBLISHER_DISPLAY_NAME | $storeVersion | x64"
+    Write-Host "Store identity: $storeIdentityName | $env:MUXT_STORE_PUBLISHER | $env:MUXT_STORE_PUBLISHER_DISPLAY_NAME | $storeVersion | x64"
 }
 
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
@@ -121,7 +124,7 @@ try {
             } finally {
                 [Console]::OutputEncoding = $previousEncoding
             }
-            New-StorePackage $report $storeVersion
+            New-StorePackage $report $storeVersion $storeIdentityName
         } else {
             Invoke-Guic (@('build') + $selectors)
         }
