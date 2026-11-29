@@ -132,36 +132,6 @@ OpenSSH configuration remain unchanged.
 - [Security and remote transfers](docs/security.md): terminal escape-sequence
   policy, OpenSSH integration, and transfer safety.
 
-## Contributing
-
-Bug reports and focused contributions are welcome. Include the muxt version,
-operating system, and steps to reproduce a bug. Review diagnostic output for
-sensitive information before sharing it.
-
-The native application lives in `app/muxt`;
-[`muxt-terminal`](crates/muxt-terminal/README.md) contains the terminal model,
-renderer, and PTY/ConPTY host.
-
-Run these checks from the repository root:
-
-```sh
-cargo fmt --all -- --check
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-```
-
-On Linux, SSH/SFTP integration tests also require `openssh-server`:
-
-```sh
-sudo mkdir -p /run/sshd
-scripts/test-ephemeral-ssh.sh
-```
-
-The script uses temporary keys and loopback servers, then removes them on exit.
-Terminal-model benchmarks are available with
-`cargo bench -p muxt-terminal --bench terminal_models --locked`; they measure
-parsing, scrollback, reflow, and search, not GPU rendering or input latency.
-
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
