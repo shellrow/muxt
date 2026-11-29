@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = ["app/muxt", "crates/muxt-terminal"]
+default-members = ["app/muxt", "crates/muxt-terminal"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+authors = ["shellrow <shellrow@foctal.com>"]
+license = "Apache-2.0"
+rust-version = "1.95"
+
+[workspace.dependencies]
+anyhow = "1"
+async-channel = "2"
+fs2 = "0.4"
+glob = "0.3"
+gpui = { package = "guic-gpui", version = "=0.7.0" }
+guic = { version = "=0.7.0", default-features = false, features = ["components", "icons", "assets", "dock"] }
+libc = "0.2"
+muxt-terminal = { path = "crates/muxt-terminal" }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+command-group = "5"
+url = "2"
+dunce = "1"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "deny"
+
+[profile.dev]
+codegen-units = 16
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

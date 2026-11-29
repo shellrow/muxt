@@ -1,0 +1,41 @@
+[package]
+name = "muxt-terminal"
+version.workspace = true
+description = "Terminal emulation, native rendering, and PTY transport for muxt."
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+guic-core = "=0.7.0"
+guic-tokens = "=0.7.0"
+portable-pty = "0.9.0"
+regex.workspace = true
+unicode-width = "0.2"
+unicode-segmentation = "1.12"
+vte = { version = "0.15", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+nix = { version = "0.28", features = ["signal", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+dunce.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "terminal_models"
+harness = false

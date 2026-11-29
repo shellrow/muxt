@@ -1,0 +1,179 @@
+# User guide
+
+For installation and default shortcuts, see the [README](../README.md).
+
+## Settings
+
+Open Settings from the command palette or edit `settings.json` in the
+[state directory](../README.md#configuration). muxt creates this file on first
+launch. Unknown fields and invalid values are rejected.
+
+The following example adds an SSH profile and a workspace template. Replace the
+host and absolute paths with your own values.
+
+```json
+{
+  "version": 1,
+  "autosave_delay_ms": 500,
+  "keymap": {
+    "workspace.show_palette": "secondary-shift-p",
+    "terminal.new": "secondary-shift-t",
+    "terminal.search": "secondary-shift-f"
+  },
+  "ssh_profiles": [
+    {
+      "id": "example-server",
+      "label": "Example server",
+      "host": "server.example.com",
+      "user": "dev",
+      "port": 22,
+      "identity_file": "/absolute/path/to/id_ed25519",
+      "use_ssh_config": false
+    }
+  ],
+  "workspace_templates": [
+    {
+      "id": "project",
+      "label": "My project",
+      "project_directory": "/absolute/path/to/project",
+      "profiles": ["default"]
+    }
+  ]
+}
+```
+
+`secondary` means Command on macOS and Ctrl on Windows/Linux. Customize
+shortcuts in `keymap`, or use `keymap_macos`, `keymap_linux`, and `keymap_windows`
+for platform overrides. Duplicate shortcuts are rejected.
+
+Settings also control the default shell, startup directory, shell arguments and
+environment, login-shell mode, terminal font, cursor, theme, ANSI colors,
+scrollback, visual bell, copy-on-select, and multiline-paste confirmation.
+Shell arguments are passed directly to the executable without shell expansion.
+
+To use separate settings and workspaces, launch a new process with
+`MUXT_STATE_DIR` set to an absolute directory. Empty or relative values are
+rejected. This also relocates diagnostics; it does not change shell home
+folders or OpenSSH configuration.
+
+If another process changes settings while you edit them, muxt reports a save
+conflict. Keep your unsaved edits or discard them and reload the file.
+
+## Workspaces
+
+Workspace layouts are saved automatically in `workspace.json`. Restoration
+starts new local shells; it cannot resume terminated processes or recover
+terminal output. Tasks, remote sessions, and tmux attachments restore stopped.
+
+The Workspace menu manages named workspaces, imports, exports, and backups.
+Creating or duplicating a workspace preserves the current layout. Switching
+saves the active workspace and asks before closing its processes. Exported files
+contain layout and restart metadata, not process memory or terminal contents.
+Recover Workspace Backup can load an existing legacy backup; current saves do
+not create rotating backups. Invalid snapshots are preserved, and recovery
+workspaces save separately.
+
+Workspace > Open Project Directory opens an existing directory in a separate
+window. Templates appear in the command palette as `Workspace: <label>` and
+require confirmation before launch. Their `profiles` list accepts shell profile
+IDs and `task:`, `ssh:`, `sftp:`, or `tmux:` profile IDs. An empty list opens the
+default shell.
+
+Quit saves every open workspace and stays open if a save fails. Forced
+termination may lose unsaved changes. On macOS, closing the last window keeps
+muxt running; its Dock icon or File > New Window reopens the last closed
+workspace. On Windows and Linux, closing the last window exits the application.
+
+## Remote sessions
+
+Quick Connect starts an SSH or interactive SFTP session. Profiles discovered
+from `~/.ssh/config` use their aliases, so OpenSSH applies its configuration,
+including `Include`, `ProxyJump`, `Match`, agents, and host-key checks. An omitted
+Quick Connect port uses the OpenSSH configuration; `host:port` overrides it.
+
+Profiles in settings can specify reconnection policy, keepalive intervals,
+startup connections, a remote working directory, and local or remote port
+forwarding. OpenSSH handles authentication and forwarding.
+
+## Clipboard and terminal history
+
+Copy and Paste use Command+C/V on macOS and Ctrl+Shift+C/V on Windows/Linux
+unless customized. Multiline paste confirmation shows the destination and an
+escaped preview. Approved text goes to the original pane even if focus changes.
+Pastes larger than 1 MiB are rejected.
+
+Scrolling back keeps your position while output arrives, until the retained
+history expires. Terminal > Jump to Latest Output (Command+End / Ctrl+End)
+returns to the live screen without sending input. Typing also returns to the
+live screen. Full-screen applications use a separate screen buffer.
+
+## SFTP file explorer
+
+The native SFTP explorer requires an already trusted host and noninteractive
+credentials, such as an SSH key or agent. Use interactive SSH first if you need
+to verify a new host key.
+
+Local files appear on the left and remote files on the right. The remote pane
+starts in the server's login directory. Each pane has a path field, navigation
+history, Home, parent navigation, a filename filter, and sortable columns.
+
+Click to select, Shift to select a range, or Ctrl/Command to toggle items.
+Double-click or Enter opens folders or transfers regular files. Upload/Download
+and dragging to the opposite pane also transfer folders. Downloads use the
+shown local directory; external files can be dropped onto the remote pane.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl/Command+L | Edit the active pane's path |
+| F2 | Rename |
+| F5 | Refresh |
+| Backspace | Open parent directory |
+
+Right-click for other actions, including copying paths and deleting entries.
+Deletion requires confirmation. Folder deletion includes hidden entries and
+removes links without following their targets.
+
+Folder transfers include nested and empty folders and hidden files. Trees with
+symlinks or special files are rejected before creating the destination.
+Keep Both creates a new destination name. Overwrite and Resume merge into an
+existing folder while preserving unrelated entries. Each file is saved
+atomically, but a folder transfer is not atomic: cancellation or failure leaves
+completed files and folders in place. Retry uses the same destination.
+
+The transfer queue shows progress, speed, remaining time, cancellation, retry,
+and partial-download cleanup. Completed entries can be cleared. Closing the
+explorer cancels active transfers. See [transfer safety](security.md#file-transfers)
+for resume behavior and remote temporary files.
+
+## Limits
+
+muxt permits four windows and sixteen terminal panes per window. Each terminal
+has at most 512 columns, 256 rows, and 32,768 cells. Scrollback is limited by both
+the configured line count and a 16 MiB history allocation budget per pane.
+These are not limits on total application memory.
+
+Native SFTP permits sixteen simultaneous operations across the application.
+Recursive transfers are limited to 32,768 entries, 64 directory levels, and
+16 MiB of path storage. `sftp_transfer_timeout_seconds` defaults to 3,600 and
+accepts values from 30 to 86,400.
+
+## Diagnostics
+
+Help > Diagnostics shows the version, platform, active profile, OpenSSH
+availability, state paths, and a copyable log tail. Logs redact recognized
+secret fields, authorization values, URI credentials, and private-key blocks.
+Review them before sharing; automatic redaction cannot identify every secret.
+
+By default, each log is limited to 1 MiB, with three rotated files retained.
+Use `diagnostic_log_max_bytes` and `diagnostic_log_files` to adjust these limits.
+Set `debug_logging` to `true` for debug events.
+
+Crash reports and performance tracing are off by default. With
+`crash_reports_enabled`, muxt retains up to five local reports containing its
+version, platform, architecture, source filename/line, and timestamp. Reports
+exclude panic payloads, terminal contents, and environment variables.
+`performance_tracing_enabled` enables debug logging and records slow workspace
+refresh durations. muxt does not upload logs or reports.
+
+For local browsing and file operations, see the
+[local file explorer guide](local-file-explorer.md).

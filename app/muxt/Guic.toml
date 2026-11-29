@@ -1,0 +1,34 @@
+schema-version = 1
+
+[app]
+identifier = "com.foctal.muxt"
+product-name = "muxt"
+
+[build]
+package = "muxt"
+bin = "muxt"
+profile = "release"
+
+[bundle]
+icons = ["../../packaging/icon.png"]
+
+[bundle.formats]
+macos = ["app", "dmg"]
+windows = ["nsis"]
+linux = ["deb", "appimage"]
+
+[signing]
+code-signing = "off"
+notarization = "off"
+
+[backend.cargo-packager]
+publisher = "Foctal"
+# Verify against muxt's Partner Center identity before Store submission.
+msix-publisher = "CN=9AFE89F1-7584-4DF8-95AD-66CFCE94E1C0"
+category = "DeveloperTool"
+license-file = "../../LICENSE"
+long-description = "A native terminal workspace with tabs, split panes, local terminals, SSH, and SFTP."
+
+[platform.linux.backend.cargo-packager]
+# Build on the oldest supported distribution and verify the installed package.
+deb-depends = ["libc6", "libgcc-s1", "libstdc++6", "libasound2 | libasound2t64", "libfontconfig1", "libxkbcommon0", "libxkbcommon-x11-0", "libxcb1", "libx11-xcb1", "libwayland-client0", "libegl1", "libvulkan1", "openssh-client"]

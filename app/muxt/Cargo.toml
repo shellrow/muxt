@@ -1,0 +1,50 @@
+[package]
+name = "muxt"
+description = "A native terminal workspace with tabs, split panes, SSH, and SFTP."
+homepage = "https://github.com/shellrow/muxt"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+dunce.workspace = true
+time = { version = "0.3", features = ["local-offset"] }
+trash = "5.2"
+notify = "8.2"
+sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+async-channel.workspace = true
+fs2.workspace = true
+glob.workspace = true
+gpui.workspace = true
+guic.workspace = true
+muxt-terminal.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+command-group.workspace = true
+url.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { package = "guic-gpui-platform", version = "=0.7.0", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { package = "guic-gpui-platform", version = "=0.7.0", features = ["font-kit"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform = { package = "guic-gpui-platform", version = "=0.7.0" }
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
