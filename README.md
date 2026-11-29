@@ -80,9 +80,6 @@ The executable is `target/release/muxt` on macOS/Linux or
 cargo run -p muxt --locked
 ```
 
-For local macOS app/DMG, Windows NSIS/MSI/MSIX, and Linux deb/AppImage builds,
-see [Native packaging](docs/packaging.md).
-
 ## Getting started
 
 muxt opens a local shell on launch. Use **+** to add a terminal with a shell
