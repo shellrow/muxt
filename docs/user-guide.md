@@ -4,9 +4,22 @@ For installation and default shortcuts, see the [README](../README.md).
 
 ## Settings
 
-Open Settings from the command palette or edit `settings.json` in the
-[state directory](../README.md#configuration). muxt creates this file on first
-launch. Unknown fields and invalid values are rejected.
+Open **Settings** from the application menu or command palette. Choose a
+category in the sidebar, or use the category menu in a narrow window. The
+search field filters across categories, including SSH profile destinations
+and keyboard shortcuts. To change a shortcut, select its binding, enter the
+new key or chord, and choose **Save**. Leave the field empty to unbind it.
+
+**Open JSON** opens `settings.json` in your system editor. muxt creates this
+file in the [state directory](../README.md#configuration) on first launch.
+Unknown fields and invalid values are rejected.
+
+Use **Export…** to choose where to save a settings JSON file. Exports omit
+SSH identity-file paths, the startup directory, shell arguments and environment,
+task profiles, and workspace templates. **Import…** opens a file picker. After
+validation, muxt asks you to confirm replacing your current settings and
+profiles. Fields missing from the file take their default values. Shell and
+scrollback changes apply when you open a new terminal.
 
 The following example adds an SSH profile and a workspace template. Replace the
 host and absolute paths with your own values.
@@ -90,6 +103,10 @@ Quick Connect starts an SSH or interactive SFTP session. Profiles discovered
 from `~/.ssh/config` use their aliases, so OpenSSH applies its configuration,
 including `Include`, `ProxyJump`, `Match`, agents, and host-key checks. An omitted
 Quick Connect port uses the OpenSSH configuration; `host:port` overrides it.
+
+In **Settings → SSH Profiles**, open **Options** and use the ↑ or ↓ button
+to move a saved profile by one position. **Open SSH** and **Open SFTP** use the
+same order. Hosts discovered from OpenSSH configuration follow the saved profiles.
 
 Profiles in settings can specify reconnection policy, keepalive intervals,
 startup connections, a remote working directory, and local or remote port

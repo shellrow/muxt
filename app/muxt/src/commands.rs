@@ -818,7 +818,7 @@ impl WorkspaceCommand {
             Self::ShowSettings => meta(
                 "app.settings",
                 "Settings",
-                "Show the settings path and guidance",
+                "Browse, search, and change application settings",
                 "Application",
                 &["preferences", "configuration"],
                 Safe,
@@ -826,17 +826,17 @@ impl WorkspaceCommand {
             Self::ExportSettings => meta(
                 "settings.export",
                 "Export Settings",
-                "Copy versioned settings without private-key paths",
+                "Save a redacted settings JSON file",
                 "Application",
-                &["preferences", "backup", "copy"],
+                &["preferences", "backup", "file"],
                 Safe,
             ),
             Self::ImportSettings => meta(
                 "settings.import",
                 "Import Settings",
-                "Validate and import versioned settings from the clipboard",
+                "Choose and import a settings JSON file",
                 "Application",
-                &["preferences", "restore", "clipboard"],
+                &["preferences", "restore", "file"],
                 Caution,
             ),
             Self::ShowDiagnostics => meta(

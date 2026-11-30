@@ -10,6 +10,7 @@ mod local_history;
 mod local_ui;
 mod remote_profiles;
 mod settings;
+mod settings_ui;
 mod sftp;
 mod sftp_explorer;
 mod sftp_protocol;
@@ -288,9 +289,16 @@ enum PendingConfirmation {
     Command(WorkspaceCommand),
     ClosePane(DockTabSelection),
     ClosePanes(Vec<DockTabSelection>),
-    Paste { pane_id: SharedString, text: String },
+    Paste {
+        pane_id: SharedString,
+        text: String,
+    },
     OpenLink(String),
     DeleteProfile(String),
+    ImportSettings {
+        file: String,
+        settings: Box<AppSettings>,
+    },
     RunTask(String),
     LaunchTemplate(String),
     SwitchWorkspace(String),
@@ -496,6 +504,7 @@ struct TerminalWorkspace {
     remote_protocol: Option<RemoteProtocol>,
     settings_search_input: Entity<TextInput>,
     settings_query: String,
+    settings_view: settings_ui::SettingsView,
     workspace_name_input: Entity<TextInput>,
     workspace_name_value: String,
     workspace_name_prompt: Option<WorkspaceNamePrompt>,
@@ -693,6 +702,7 @@ impl TerminalWorkspace {
             remote_protocol: None,
             settings_search_input,
             settings_query: String::new(),
+            settings_view: Default::default(),
             workspace_name_input,
             workspace_name_value: String::new(),
             workspace_name_prompt: None,
@@ -900,7 +910,7 @@ impl TerminalWorkspace {
         cx.new(|cx| {
             TextInput::search("settings-search", cx)
                 .placeholder("Search settings")
-                .accessible_label("Search settings sections")
+                .accessible_label("Search settings")
                 .size(ComponentSize::Small)
                 .full_width(true)
                 .value(value)
@@ -2588,6 +2598,7 @@ impl TerminalWorkspace {
             WorkspaceCommand::ReopenClosedTab => self.reopen_closed_tab(cx),
             WorkspaceCommand::ShowSettings => {
                 self.settings_query.clear();
+                self.settings_view = Default::default();
                 self.settings_search_input = Self::create_settings_search_input(String::new(), cx);
                 self.info_dialog = Some(InfoDialog::Settings);
                 cx.notify();
@@ -5637,6 +5648,7 @@ impl Render for TerminalWorkspace {
             }))
             .on_action(cx.listener(|this, action: &SettingsQueryChanged, _, cx| {
                 this.settings_query = action.query.chars().take(128).collect();
+                this.settings_view.reset_results();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, action: &WorkspaceNameChanged, _, cx| {
@@ -6809,9 +6821,10 @@ impl TerminalWorkspace {
         header.into_any_element()
     }
 
-    fn render_dialog(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(confirmation) = self.pending_confirmation.clone() {
-            let selection = match &confirmation {
+    fn render_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(confirmation) = &self.pending_confirmation {
+            let selection = match confirmation {
+                PendingConfirmation::ImportSettings { file, .. } => Some(file.clone()),
                 PendingConfirmation::Paste { pane_id, text } => {
                     let title = self
                         .panes
@@ -6873,7 +6886,7 @@ impl TerminalWorkspace {
                     "The terminal still has a running process. Closing it will terminate the session.",
                     "Close Terminal",
                 ),
-                PendingConfirmation::ClosePanes(ref selections) => (
+                PendingConfirmation::ClosePanes(selections) => (
                     "Close running terminals?",
                     if selections.len() == 1 {
                         "One selected terminal still has a running process. Closing it will terminate the session."
@@ -6891,6 +6904,11 @@ impl TerminalWorkspace {
                     "Open external link?",
                     "This target was supplied by terminal output. Continue only if you trust its source.",
                     "Open Link",
+                ),
+                PendingConfirmation::ImportSettings { .. } => (
+                    "Replace current settings?",
+                    "This replaces your settings and profiles with the contents of the selected file. Missing settings use their defaults.",
+                    "Import Settings",
                 ),
                 PendingConfirmation::DeleteProfile(_) => (
                     "Delete remote profile?",
@@ -6982,6 +7000,17 @@ impl TerminalWorkspace {
                                 this.status = SharedString::from("Opened confirmed external link");
                                 this.focus_active_terminal_next_frame(window, cx);
                             }
+                            PendingConfirmation::ImportSettings { settings, .. } => {
+                                let result = settings_path().and_then(|path| {
+                                    this.install_imported_settings(*settings, &path, cx)
+                                });
+                                if let Err(error) = result {
+                                    this.settings_feedback(
+                                        format!("Settings import failed: {error}"),
+                                        cx,
+                                    );
+                                }
+                            }
                             PendingConfirmation::DeleteProfile(profile_id) => {
                                 this.delete_profile(&profile_id, cx);
                                 this.focus_profile_dialog(window, cx);
@@ -7034,6 +7063,14 @@ impl TerminalWorkspace {
                         }
                         Some(PendingConfirmation::DeleteRemote(_)) => {
                             this.focus_sftp_explorer(sftp_explorer::Side::Remote, window, cx)
+                        }
+                        Some(PendingConfirmation::ImportSettings { .. })
+                            if this.info_dialog == Some(InfoDialog::Settings) =>
+                        {
+                            this.settings_search_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .focus(window, cx);
                         }
                         Some(PendingConfirmation::DeleteProfile(_)) => {
                             this.focus_profile_dialog(window, cx)
@@ -7148,7 +7185,7 @@ impl TerminalWorkspace {
             return div().into_any_element();
         };
         if dialog == InfoDialog::Settings && self.settings_error.is_none() {
-            return self.render_settings_dialog(cx);
+            return self.render_settings_dialog(window, cx);
         }
         if dialog == InfoDialog::LocalFiles {
             return self.render_local_files(cx);
@@ -7312,310 +7349,6 @@ impl TerminalWorkspace {
         dialog.into_any_element()
     }
 
-    fn render_settings_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
-        let operation_button = |label: &'static str, operation: &'static str, target: String| {
-            Button::new(label)
-                .id(format!("settings-{operation}-{target}-{label}"))
-                .accessible_label(match operation {
-                    "font.decrease" => "Decrease font size",
-                    "font.increase" => "Increase font size",
-                    "profile.move_up" => "Move profile up",
-                    "profile.move_down" => "Move profile down",
-                    _ => label,
-                })
-                .secondary()
-                .size(ComponentSize::Small)
-                .on_click(move |_, window, cx| {
-                    window.dispatch_action(
-                        Box::new(ApplySetting {
-                            operation: operation.into(),
-                            target: target.clone(),
-                        }),
-                        cx,
-                    );
-                })
-        };
-        let query = self.settings_query.trim().to_ascii_lowercase();
-        let matches = |keywords: &str| {
-            query.is_empty()
-                || keywords
-                    .to_ascii_lowercase()
-                    .split_whitespace()
-                    .any(|keyword| keyword.contains(&query) || query.contains(keyword))
-        };
-        let mut sections = div().flex().flex_col().gap_2();
-        if matches(
-            "general navigator close confirmation paste policy notifications copy select login shell startup",
-        ) {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("General"))
-                    .child(Label::new(format!(
-                        "Navigator: {} · Close confirmation: {} · Multiline paste confirmation: {} · Copy on select: {} · Login shell: {} · Notifications: {}",
-                        on_off(self.navigator_visible),
-                        on_off(self.settings.confirm_close_running),
-                        on_off(self.settings.confirm_multiline_paste),
-                        on_off(self.settings.copy_on_select),
-                        on_off(self.settings.login_shell),
-                        on_off(self.settings.terminal_notifications)
-                    )).muted(true))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(operation_button("Navigator", "navigator.toggle", String::new()))
-                            .child(operation_button("Close confirmation", "close_confirmation.toggle", String::new()))
-                            .child(operation_button("Paste confirmation", "paste_confirmation.toggle", String::new()))
-                            .child(operation_button("Copy on select", "copy_on_select.toggle", String::new()))
-                            .child(operation_button("Login shell", "login_shell.toggle", String::new()))
-                            .child(operation_button("Notifications", "notifications.toggle", String::new())),
-                    ),
-            );
-        }
-        if matches(
-            "appearance font family size weight line height ligature motion animation theme color glyph fallback",
-        ) {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("Appearance"))
-                    .child(
-                        Label::new(format!(
-                            "Theme: {:?} · Terminal font: {} · {} pt · weight {} · line {}% · ligatures {} · Reduced motion: {}",
-                            self.settings.theme,
-                            if self.settings.terminal_font_family.is_empty() { "platform monospace" } else { self.settings.terminal_font_family.as_str() },
-                            self.terminal_font_size,
-                            self.settings.terminal_font_weight,
-                            self.settings.terminal_line_height_percent,
-                            on_off(self.settings.terminal_ligatures),
-                            on_off(self.settings.reduced_motion)
-                        ))
-                        .muted(true),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(operation_button("−", "font.decrease", String::new()))
-                            .child(operation_button("+", "font.increase", String::new()))
-                            .child(operation_button("Reset", "font.reset", String::new()))
-                            .child(operation_button("Weight", "font.weight", String::new()))
-                            .child(operation_button("Line height", "font.line_height", String::new()))
-                            .child(operation_button("Ligatures", "font.ligatures", String::new()))
-                            .child(operation_button("Theme", "theme.cycle", String::new()))
-                            .child(operation_button(
-                                "Reduced motion",
-                                "motion.toggle",
-                                String::new(),
-                            )),
-                    ),
-            );
-        }
-        if matches("terminal bell scrollback ambiguous width cursor") {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("Terminal"))
-                    .child(
-                        Label::new(format!(
-                            "Bell: {:?} · Cursor: {:?} · Scrollback: {} lines · Ambiguous width: {}",
-                            self.settings.bell_behavior,
-                            self.settings.cursor,
-                            self.settings.scrollback_lines,
-                            self.settings.ambiguous_width
-                        ))
-                        .muted(true),
-                    )
-                    .child(operation_button(
-                        "Toggle visual bell",
-                        "bell.toggle",
-                        String::new(),
-                    ))
-                    .child(operation_button("Cursor", "cursor.cycle", String::new())),
-            );
-        }
-        if matches("profiles ssh host remote create duplicate reorder delete") {
-            let mut profiles = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(Label::new("Profiles"));
-            for profile in &self.ssh_profiles {
-                let summary = div()
-                    .debug_selector({
-                        let id = profile.id.clone();
-                        move || format!("settings-profile-summary-{id}")
-                    })
-                    .child(Label::new(format!(
-                        "{}{} · {}",
-                        profile.icon.as_deref().unwrap_or(""),
-                        profile.label,
-                        profile.destination()
-                    )));
-                let actions = [
-                    ("Edit", "profile.edit"),
-                    ("↑", "profile.move_up"),
-                    ("↓", "profile.move_down"),
-                    ("Duplicate", "profile.duplicate"),
-                    ("Style", "profile.cycle_style"),
-                    ("Notify", "profile.notifications"),
-                    ("Reconnect", "profile.reconnect"),
-                    ("Keepalive", "profile.keepalive"),
-                    ("Startup", "profile.startup"),
-                    ("Delete", "profile.delete"),
-                ];
-                profiles = profiles.child(
-                    div().flex().flex_col().gap_1().child(summary).child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(actions.into_iter().map(|(label, operation)| {
-                                operation_button(label, operation, profile.id.clone())
-                            })),
-                    ),
-                );
-            }
-            profiles = profiles.child(operation_button(
-                "Add profile",
-                "profile.add",
-                String::new(),
-            ));
-            sections = sections.child(profiles);
-        }
-        if matches("key bindings shortcuts keyboard import export") {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("Key Bindings"))
-                    .child(Label::new(format!(
-                        "{} configured command bindings. Import/export commands are available from the Application menu.",
-                        self.settings.keymap.values().filter(|value| !value.is_empty()).count()
-                    )).muted(true)),
-            );
-        }
-        if matches("advanced debug logging diagnostics") {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("Advanced"))
-                    .child(
-                        Label::new(format!(
-                            "Debug logging: {} · Crash reports: {} · Performance tracing: {} · Rotation: {} bytes × {} generations",
-                            on_off(self.settings.debug_logging),
-                            on_off(self.settings.crash_reports_enabled),
-                            on_off(self.settings.performance_tracing_enabled),
-                            self.settings.diagnostic_log_max_bytes,
-                            self.settings.diagnostic_log_files
-                        ))
-                        .muted(true),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(operation_button(
-                                "Debug logging",
-                                "debug_logging.toggle",
-                                String::new(),
-                            ))
-                            .child(operation_button(
-                                "Crash reports",
-                                "crash_reports.toggle",
-                                String::new(),
-                            ))
-                            .child(operation_button(
-                                "Performance tracing",
-                                "performance_tracing.toggle",
-                                String::new(),
-                            )),
-                    ),
-            );
-        }
-        if matches("ssh remote quick connect config authentication trust") {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("SSH"))
-                    .child(
-                        Label::new(
-                            "OpenSSH controls authentication and host-key trust. Quick Connect creates a validated reusable profile.",
-                        )
-                        .muted(true),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(operation_button(
-                                "Quick Connect",
-                                "profile.add",
-                                String::new(),
-                            ))
-                            .child(operation_button(
-                                "Open SSH config",
-                                "ssh.open_config",
-                                String::new(),
-                            )),
-                    ),
-            );
-        }
-        let content = div()
-            .w_full()
-            .min_w_0()
-            .max_h(px(520.0))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(self.settings_search_input.clone())
-            .child(
-                div()
-                    .id("settings-sections-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(sections),
-            );
-        Dialog::new("terminal-workspace-settings")
-            .open(true)
-            .title("Settings")
-            .description("Safe changes apply immediately. Session, scrollback, and keymap changes loaded from JSON apply to new sessions or after restart.")
-            .content(content)
-            .primary_label("Copy Path")
-            .secondary_label("Close")
-            .on_confirm(cx.listener(|this, _, window, cx| {
-                if let Ok(path) = settings_path() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
-                    this.status = SharedString::from("Copied settings path");
-                }
-                this.info_dialog = None;
-                this.focus_active_terminal_next_frame(window, cx);
-                cx.notify();
-            }))
-            .on_cancel(cx.listener(|this, _, window, cx| {
-                this.info_dialog = None;
-                this.focus_active_terminal_next_frame(window, cx);
-                cx.notify();
-            }))
-            .into_any_element()
-    }
-
     fn diagnostics_report(&self) -> String {
         let settings = settings_path()
             .map_or_else(|error| error.to_string(), |path| path.display().to_string());
@@ -7662,24 +7395,6 @@ impl TerminalWorkspace {
             report.push_str(&log_tail);
         }
         report
-    }
-
-    fn export_settings(&mut self, cx: &mut Context<Self>) {
-        match self.settings.export_json() {
-            Ok(settings) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(settings));
-                self.status = SharedString::from("Copied redacted settings export");
-            }
-            Err(error) => {
-                self.status = SharedString::from(format!("Settings export failed: {error}"));
-                self.log_diagnostic(
-                    DiagnosticLevel::Error,
-                    "settings",
-                    &format!("Settings export failed: {error}"),
-                );
-            }
-        }
-        cx.notify();
     }
 
     fn apply_setting(
@@ -7876,29 +7591,25 @@ impl TerminalWorkspace {
                 self.settings.terminal_font_size = 14;
             }
             "font.weight" => {
-                self.settings.terminal_font_weight = match self.settings.terminal_font_weight {
-                    100..=399 => 400,
-                    400..=599 => 600,
-                    _ => 300,
-                };
+                if let Ok(value @ (300 | 400 | 600 | 700)) = target.parse() {
+                    self.settings.terminal_font_weight = value;
+                }
             }
             "font.line_height" => {
-                self.settings.terminal_line_height_percent =
-                    match self.settings.terminal_line_height_percent {
-                        100..=124 => 125,
-                        125..=149 => 150,
-                        _ => 110,
-                    };
+                if let Ok(value @ (100 | 110 | 125 | 150)) = target.parse() {
+                    self.settings.terminal_line_height_percent = value;
+                }
             }
             "font.ligatures" => {
                 self.settings.terminal_ligatures = !self.settings.terminal_ligatures;
             }
-            "theme.cycle" => {
-                self.settings.theme = match self.settings.theme {
-                    ThemePreference::Dark => ThemePreference::Light,
-                    ThemePreference::Light => ThemePreference::HighContrastDark,
-                    ThemePreference::HighContrastDark => ThemePreference::HighContrastLight,
-                    ThemePreference::HighContrastLight => ThemePreference::Dark,
+            "theme.set" => {
+                self.settings.theme = match target {
+                    "dark" => ThemePreference::Dark,
+                    "light" => ThemePreference::Light,
+                    "contrast-dark" => ThemePreference::HighContrastDark,
+                    "contrast-light" => ThemePreference::HighContrastLight,
+                    _ => return,
                 };
                 cx.set_global(configured_theme(self.settings.theme));
             }
@@ -7909,12 +7620,25 @@ impl TerminalWorkspace {
                     BellBehavior::Visual => BellBehavior::None,
                 };
             }
-            "cursor.cycle" => {
-                self.settings.cursor = match self.settings.cursor {
-                    CursorPreference::Application => CursorPreference::Block,
-                    CursorPreference::Block => CursorPreference::Underline,
-                    CursorPreference::Underline => CursorPreference::Bar,
-                    CursorPreference::Bar => CursorPreference::Application,
+            "scrollback.set" => {
+                let Ok(value @ 0..=1_000_000) = target.parse() else {
+                    return;
+                };
+                self.settings.scrollback_lines = value;
+            }
+            "width.set" => {
+                let Ok(value @ (1 | 2)) = target.parse() else {
+                    return;
+                };
+                self.settings.ambiguous_width = value;
+            }
+            "cursor.set" => {
+                self.settings.cursor = match target {
+                    "application" => CursorPreference::Application,
+                    "block" => CursorPreference::Block,
+                    "underline" => CursorPreference::Underline,
+                    "bar" => CursorPreference::Bar,
+                    _ => return,
                 };
             }
             "close_confirmation.toggle" => {
@@ -7939,14 +7663,7 @@ impl TerminalWorkspace {
             "crash_reports.toggle" => {
                 self.settings.crash_reports_enabled = !self.settings.crash_reports_enabled;
                 let enabled = self.settings.crash_reports_enabled;
-                let result = if enabled {
-                    platform_state_directory().and_then(|directory| {
-                        install_crash_reporter(directory.join("crashes"), true)
-                    })
-                } else {
-                    install_crash_reporter(PathBuf::new(), false)
-                };
-                if let Err(error) = result {
+                if let Err(error) = configure_crash_reports(enabled) {
                     self.settings.crash_reports_enabled = false;
                     self.status = SharedString::from(format!(
                         "Crash reporting could not be enabled: {error}"
@@ -7962,12 +7679,10 @@ impl TerminalWorkspace {
                 self.reconfigure_diagnostic_logger();
             }
             "profile.add" => {
-                self.show_remote_profiles(false, window, cx);
                 self.edit_remote_profile(None, window, cx);
                 return;
             }
             "profile.edit" => {
-                self.show_remote_profiles(false, window, cx);
                 self.edit_remote_profile(Some(target), window, cx);
                 return;
             }
@@ -8269,53 +7984,6 @@ impl TerminalWorkspace {
                 )
             })
             .ok();
-    }
-
-    fn import_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.status = SharedString::from("Settings import failed: clipboard has no text");
-            cx.notify();
-            return;
-        };
-        match AppSettings::import_json(&source)
-            .and_then(|settings| settings_path().map(|path| (settings, path)))
-            .and_then(|(settings, path)| {
-                settings.adopt_source(&self.settings);
-                settings.write(&path)?;
-                Ok(settings)
-            }) {
-            Ok(settings) => {
-                let session_changes = settings.default_profile != self.settings.default_profile
-                    || settings.ssh_profiles != self.settings.ssh_profiles
-                    || settings.ambiguous_width != self.settings.ambiguous_width
-                    || settings.scrollback_lines != self.settings.scrollback_lines
-                    || settings.keymap != self.settings.keymap;
-                self.terminal_font_size = settings.terminal_font_size;
-                self.navigator_visible = settings.navigator_visible;
-                self.navigator_width = settings.navigator_width;
-                self.ssh_profiles = settings.merged_ssh_profiles();
-                self.settings = settings;
-                cx.set_global(configured_theme(self.settings.theme));
-                apply_workspace_key_bindings(&self.settings, cx);
-                self.refresh_application_menus(cx);
-                self.settings_error = None;
-                self.mark_structure_changed();
-                self.status = SharedString::from(if session_changes {
-                    "Imported settings; shortcuts applied and session changes apply to new terminals"
-                } else {
-                    "Imported settings and applied safe changes"
-                });
-            }
-            Err(error) => {
-                self.status = SharedString::from(format!("Settings import failed: {error}"));
-                self.log_diagnostic(
-                    DiagnosticLevel::Warning,
-                    "settings",
-                    &format!("Settings import failed: {error}"),
-                );
-            }
-        }
-        cx.notify();
     }
 
     fn log_diagnostic(&mut self, level: DiagnosticLevel, category: &str, message: &str) {
@@ -10623,8 +10291,7 @@ fn open_application_window(cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Ro
         };
     cx.set_theme(configured_theme(settings.theme));
     if settings.crash_reports_enabled {
-        let crash_reporter = platform_state_directory()
-            .and_then(|directory| install_crash_reporter(directory.join("crashes"), true));
+        let crash_reporter = configure_crash_reports(true);
         if let Err(error) = crash_reporter {
             let warning = format!("Crash reporting is unavailable: {error}");
             settings_warning = Some(
@@ -10705,9 +10372,17 @@ fn apply_workspace_key_bindings(settings: &AppSettings, cx: &mut App) {
     cx.bind_keys(configured_key_bindings(settings));
 }
 
+fn configure_crash_reports(enabled: bool) -> anyhow::Result<()> {
+    if enabled {
+        install_crash_reporter(platform_state_directory()?.join("crashes"), true)
+    } else {
+        install_crash_reporter(PathBuf::new(), false)
+    }
+}
+
 fn configured_key_bindings(settings: &AppSettings) -> Vec<KeyBinding> {
     settings
-        .keymap
+        .effective_keymap()
         .iter()
         .filter(|(_, binding)| !binding.trim().is_empty())
         .map(|(command, binding)| {
@@ -12139,6 +11814,7 @@ mod tests {
                     .expect("profile")
                 })
                 .collect();
+            this.settings.ssh_profiles = this.ssh_profiles.clone();
         });
         cx.update(|window, _| window.enable_a11y_for_testing());
         for dialog in [
@@ -12161,6 +11837,12 @@ mod tests {
             this.settings_query = "profiles".into();
             cx.notify();
         });
+        cx.simulate_resize(size(px(1100.), px(800.)));
+        let options = cx
+            .debug_bounds("guic-button-profile-options-first")
+            .expect("profile options");
+        cx.simulate_click(options.center(), Modifiers::none());
+        let mut previous_width = px(0.);
         for (width, height) in [
             (360.0, 640.0),
             (480.0, 360.0),
@@ -12168,7 +11850,17 @@ mod tests {
             (1440.0, 900.0),
         ] {
             cx.simulate_resize(size(px(width), px(height)));
-            let card = cx.debug_bounds("guic-dialog-card").expect("settings card");
+            let card = cx.debug_bounds("settings-card").expect("settings card");
+            assert!(card.size.width > previous_width);
+            previous_width = card.size.width;
+            assert_eq!(
+                cx.debug_bounds("settings-nav-General").is_some(),
+                width >= 800.
+            );
+            let footer = cx
+                .debug_bounds("guic-button-settings-export")
+                .expect("export button");
+            assert!(footer.right() <= card.right() && footer.bottom() <= card.bottom());
             assert!(card.left() >= px(0.0) && card.right() <= px(width));
             assert!(card.top() >= px(0.0) && card.bottom() <= px(height));
             let summary = cx
@@ -12184,14 +11876,17 @@ mod tests {
                 .debug_bounds("settings-profile-summary-second")
                 .expect("second profile");
             assert!(
-                summary.size.width >= card.size.width * 0.8,
+                summary.size.width
+                    >= cx
+                        .debug_bounds("settings-results")
+                        .expect("settings results")
+                        .size
+                        .width
+                        * 0.8,
                 "summary must use the dialog width"
             );
             assert!(summary.bottom() <= edit.top());
-            assert!(
-                delete.top() > edit.top(),
-                "actions should wrap within the dialog"
-            );
+            assert!(delete.top() >= edit.top());
             assert!(delete.right() <= card.right() && delete.bottom() <= next.top());
         }
         workspace.update(cx, |this, _| this.terminate_all_sessions());

@@ -271,31 +271,7 @@ impl AppSettings {
             return Ok(settings);
         }
         let bytes = crate::storage::read_bounded(if path.exists() { path } else { &backup })?;
-        let mut source: serde_json::Value = serde_json::from_slice(&bytes)?;
-        if source.get("version").and_then(serde_json::Value::as_u64) == Some(0) {
-            source["version"] = serde_json::Value::from(SETTINGS_VERSION);
-        }
-        let overridden = source
-            .get("keymap")
-            .and_then(serde_json::Value::as_object)
-            .map(|map| map.keys().cloned().collect::<HashSet<_>>())
-            .unwrap_or_default();
-        let platform_overrides = source
-            .get(platform_keymap_field())
-            .and_then(serde_json::Value::as_object)
-            .map(|map| map.keys().cloned().collect::<HashSet<_>>())
-            .unwrap_or_default();
-        let mut settings: Self = serde_json::from_value(source)?;
-        settings.migrate_shortcuts();
-        for (command, binding) in Self::default().keymap {
-            if !overridden.contains(&command) && !platform_overrides.contains(&command) {
-                settings.keymap.insert(command, binding);
-            }
-        }
-        for (command, binding) in settings.current_platform_keymap().clone() {
-            settings.keymap.insert(command, binding);
-        }
-        settings.validate()?;
+        let settings = Self::decode_json(&bytes)?;
         if path.exists() {
             *settings.source_bytes.borrow_mut() = Some(bytes);
         }
@@ -383,8 +359,19 @@ impl AppSettings {
             source.len() as u64 <= crate::storage::MAX_STATE_BYTES,
             "settings exceed the 8 MiB limit"
         );
-        let mut settings: Self = serde_json::from_str(source)?;
+        Self::decode_json(source.as_bytes())
+    }
+
+    fn decode_json(bytes: &[u8]) -> anyhow::Result<Self> {
+        let mut source: serde_json::Value = serde_json::from_slice(bytes)?;
+        if source.get("version").and_then(serde_json::Value::as_u64) == Some(0) {
+            source["version"] = serde_json::Value::from(SETTINGS_VERSION);
+        }
+        let mut settings: Self = serde_json::from_value(source)?;
         settings.migrate_shortcuts();
+        for (command, binding) in Self::default().keymap {
+            settings.keymap.entry(command).or_insert(binding);
+        }
         settings.validate()?;
         Ok(settings)
     }
@@ -473,7 +460,7 @@ impl AppSettings {
                     .all(|value| value.len() <= 64 * 1024),
             "shell_environment is invalid"
         );
-        validate_keymap(&self.keymap, true, current_platform())?;
+        validate_keymap(&self.effective_keymap(), true, current_platform())?;
         validate_keymap(&self.keymap_macos, true, KeymapPlatform::Macos)?;
         validate_keymap(&self.keymap_linux, true, KeymapPlatform::Linux)?;
         validate_keymap(&self.keymap_windows, true, KeymapPlatform::Windows)?;
@@ -524,9 +511,31 @@ impl AppSettings {
         }
     }
 
+    pub fn effective_keymap(&self) -> BTreeMap<String, String> {
+        let mut bindings = self.keymap.clone();
+        bindings.extend(self.current_platform_keymap().clone());
+        bindings
+    }
+
+    pub fn set_binding(&mut self, command: WorkspaceCommand, binding: String) {
+        let overrides = if cfg!(target_os = "macos") {
+            &mut self.keymap_macos
+        } else if cfg!(windows) {
+            &mut self.keymap_windows
+        } else {
+            &mut self.keymap_linux
+        };
+        if let Some(value) = overrides.get_mut(command.id()) {
+            *value = binding;
+        } else {
+            self.keymap.insert(command.id().into(), binding);
+        }
+    }
+
     pub fn binding_for(&self, command: WorkspaceCommand) -> Option<&str> {
-        self.keymap
+        self.current_platform_keymap()
             .get(command.id())
+            .or_else(|| self.keymap.get(command.id()))
             .map(String::as_str)
             .filter(|binding| !binding.trim().is_empty())
     }
@@ -561,7 +570,8 @@ impl AppSettings {
                     .filter(|profile| profile_ids.insert(profile.id.clone())),
             );
         }
-        profiles.sort_by(|left, right| {
+        // Keep saved profiles in their configured order. Rank only discovered hosts by recency.
+        profiles[self.ssh_profiles.len()..].sort_by(|left, right| {
             let left_recent = self
                 .recent_remote_profiles
                 .iter()
@@ -671,6 +681,7 @@ fn valid_environment_key(key: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
+#[cfg(test)]
 fn platform_keymap_field() -> &'static str {
     match current_platform() {
         KeymapPlatform::Macos => "keymap_macos",
@@ -1674,6 +1685,21 @@ mod tests {
             settings
                 .display_binding_for(WorkspaceCommand::NewTerminal)
                 .is_some_and(|binding| binding.contains(", "))
+        );
+
+        let mut imported =
+            AppSettings::import_json(&settings.export_json().expect("export keymap"))
+                .expect("import keymap");
+        let original = imported.keymap[WorkspaceCommand::NewTerminal.id()].clone();
+        assert_eq!(value["keymap"]["terminal.new"], original);
+        imported.set_binding(WorkspaceCommand::NewTerminal, "ctrl-k ctrl-n".into());
+        let export: serde_json::Value =
+            serde_json::from_str(&imported.export_json().expect("export edited keymap"))
+                .expect("parse exported keymap");
+        assert_eq!(export["keymap"]["terminal.new"], original);
+        assert_eq!(
+            export[platform_keymap_field()]["terminal.new"],
+            "ctrl-k ctrl-n"
         );
 
         fs::remove_dir_all(directory).expect("test directory is removed");

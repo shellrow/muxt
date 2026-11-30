@@ -1,7 +1,14 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileDialogSource {
+    Settings,
+    OpenSsh,
+    OpenSftp,
+}
+
 pub(super) struct ProfileDialog {
-    sftp: bool,
+    source: ProfileDialogSource,
     filter: Entity<TextInput>,
     editor: Option<ProfileEditor>,
     error: Option<SharedString>,
@@ -15,13 +22,8 @@ struct ProfileEditor {
     directory: Entity<TextInput>,
 }
 
-impl TerminalWorkspace {
-    pub(super) fn show_remote_profiles(
-        &mut self,
-        sftp: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+impl ProfileDialog {
+    fn new(source: ProfileDialogSource, cx: &mut Context<TerminalWorkspace>) -> Self {
         let workspace = cx.entity().downgrade();
         let filter = cx.new(|cx| {
             TextInput::search("remote-profile-filter", cx)
@@ -32,22 +34,43 @@ impl TerminalWorkspace {
                     let _ = workspace.update(cx, |_, cx| cx.notify());
                 })
         });
-        self.palette_open = false;
-        self.toolbar_menu = None;
-        self.search_open = false;
-        self.profile_dialog = Some(ProfileDialog {
-            sftp,
+        Self {
+            source,
             filter,
             editor: None,
             error: None,
-        });
+        }
+    }
+}
+
+impl TerminalWorkspace {
+    pub(super) fn show_remote_profiles(
+        &mut self,
+        sftp: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette_open = false;
+        self.toolbar_menu = None;
+        self.search_open = false;
+        let source = if sftp {
+            ProfileDialogSource::OpenSftp
+        } else {
+            ProfileDialogSource::OpenSsh
+        };
+        self.profile_dialog = Some(ProfileDialog::new(source, cx));
         self.focus_profile_dialog(window, cx);
         cx.notify();
     }
 
     pub(super) fn focus_profile_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = &self.profile_dialog else {
-            self.focus_active_terminal_next_frame(window, cx);
+            if self.info_dialog == Some(InfoDialog::Settings) {
+                let focus = self.settings_search_input.read(cx).focus_handle(cx);
+                window.on_next_frame(move |window, cx| focus.focus(window, cx));
+            } else {
+                self.focus_active_terminal_next_frame(window, cx);
+            }
             return;
         };
         let input = dialog
@@ -69,12 +92,10 @@ impl TerminalWorkspace {
     pub(super) fn cancel_profile_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(dialog) = &mut self.profile_dialog {
             dialog.error = None;
-            if dialog.editor.take().is_some() {
-                self.focus_profile_dialog(window, cx);
-            } else {
+            if dialog.editor.take().is_none() || dialog.source == ProfileDialogSource::Settings {
                 self.profile_dialog = None;
-                self.focus_active_terminal_next_frame(window, cx);
             }
+            self.focus_profile_dialog(window, cx);
         }
         cx.notify();
     }
@@ -155,10 +176,11 @@ impl TerminalWorkspace {
             ),
             original,
         };
-        if let Some(dialog) = &mut self.profile_dialog {
-            dialog.editor = Some(editor);
-            dialog.error = None;
-        }
+        let dialog = self
+            .profile_dialog
+            .get_or_insert_with(|| ProfileDialog::new(ProfileDialogSource::Settings, cx));
+        dialog.editor = Some(editor);
+        dialog.error = None;
         self.focus_profile_dialog(window, cx);
         cx.notify();
     }
@@ -310,7 +332,8 @@ impl TerminalWorkspace {
         let Some(state) = &self.profile_dialog else {
             return div().into_any_element();
         };
-        let protocol = if state.sftp { "SFTP" } else { "SSH" };
+        let sftp = state.source == ProfileDialogSource::OpenSftp;
+        let protocol = if sftp { "SFTP" } else { "SSH" };
         let scroll_height = (window.viewport_size().height - px(240.0))
             .max(px(80.0))
             .min(px(420.0));
@@ -391,7 +414,6 @@ impl TerminalWorkspace {
             let id = profile.id.clone();
             let edit_id = id.clone();
             let delete_id = id.clone();
-            let sftp = state.sftp;
             let managed = self
                 .settings
                 .ssh_profiles
@@ -528,7 +550,11 @@ mod tests {
             });
             workspace.update(cx, |this, _| {
                 assert!(!this.palette_open);
-                assert_eq!(this.profile_dialog.as_ref().expect("picker").sftp, sftp);
+                assert_eq!(
+                    this.profile_dialog.as_ref().expect("picker").source
+                        == ProfileDialogSource::OpenSftp,
+                    sftp
+                );
             });
             assert!(cx.debug_bounds("remote-profile-list").is_some());
             assert!(cx.debug_bounds("workspace-command-palette-card").is_none());
@@ -553,7 +579,8 @@ mod tests {
                     this.profile_dialog
                         .as_ref()
                         .expect("picker from palette")
-                        .sftp,
+                        .source
+                        == ProfileDialogSource::OpenSftp,
                     sftp
                 );
             });
