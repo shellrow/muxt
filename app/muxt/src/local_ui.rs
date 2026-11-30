@@ -1578,6 +1578,7 @@ impl TerminalWorkspace {
         }
         let mut panel = div()
             .id(format!("files-pane-{side}"))
+            .key_context("MuxtFilePane")
             .debug_selector(move || format!("files-pane-{side}"))
             .track_focus(&pane.focus)
             .tab_index(0)
@@ -2373,6 +2374,7 @@ mod integration_tests {
     #[gpui::test]
     fn local_copy_paste_and_terminal_directory_use_the_visible_pane(cx: &mut TestAppContext) {
         cx.update(guic::init);
+        cx.update(|cx| apply_workspace_key_bindings(&AppSettings::default(), cx));
         let root = tempfile::tempdir().expect("fixture");
         let source = root.path().join("source");
         let destination = root.path().join("destination");
@@ -2408,8 +2410,14 @@ mod integration_tests {
             cx.notify();
         });
         cx.update(|window, cx| {
+            workspace.read(cx).local_ui.panes[0]
+                .focus
+                .clone()
+                .focus(window, cx);
+        });
+        cx.simulate_keystrokes("secondary-c");
+        cx.update(|window, cx| {
             workspace.update(cx, |this, cx| {
-                this.apply_local_action("local.copy", "0", window, cx);
                 this.apply_local_action("local.paste", "1", window, cx);
                 assert!(this.local_ui.busy());
                 assert!(!this.persist_before_close(cx));

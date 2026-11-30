@@ -97,8 +97,12 @@ forwarding. OpenSSH handles authentication and forwarding.
 
 ## Clipboard and terminal history
 
-Copy and Paste use Command+C/V on macOS and Ctrl+Shift+C/V on Windows/Linux
-unless customized. Multiline paste confirmation shows the destination and an
+Copy and Paste default to Command+C/V on macOS, Ctrl+C/V on Windows, and
+Ctrl+Shift+C/V on Linux. On Windows, Ctrl+C reaches the foreground process
+when no terminal text is selected. On Linux, both Ctrl+C and Ctrl+V reach the
+foreground process even when text is selected.
+Existing bindings in `settings.json` take precedence over these defaults.
+Multiline paste confirmation shows the destination and an
 escaped preview. Approved text goes to the original pane even if focus changes.
 Pastes larger than 1 MiB are rejected.
 

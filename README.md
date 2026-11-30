@@ -93,7 +93,7 @@ profile, **Split** to arrange panes, or the command palette to find an action.
 | Previous / next pane | Command+Shift+Left / Right | Ctrl+Shift+Left / Right |
 | Search terminal history | Command+Shift+F | Ctrl+Shift+F |
 | Local file explorer | Command+Shift+E | Ctrl+Shift+E |
-| Copy / paste | Command+C / V | Ctrl+Shift+C / V |
+| Copy / paste | Command+C / V | Ctrl+C / V (Windows), Ctrl+Shift+C / V (Linux) |
 | Save workspace | Command+Shift+S | Ctrl+Shift+S |
 
 These are the defaults for a new configuration. Search the command palette for

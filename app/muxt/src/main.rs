@@ -5616,7 +5616,11 @@ impl Render for TerminalWorkspace {
         let mut root = div()
             .id("muxt-workspace")
             .text_size(px(theme.typography.text_sm))
-            .key_context("MuxtWorkspace")
+            .key_context(if availability.has_selection {
+                "MuxtWorkspace TerminalSelection"
+            } else {
+                "MuxtWorkspace"
+            })
             .on_action(cx.listener(|this, action: &InvokeCommand, window, cx| {
                 this.execute_command(&action.command, window, cx);
             }))
@@ -10707,12 +10711,26 @@ fn configured_key_bindings(settings: &AppSettings) -> Vec<KeyBinding> {
         .iter()
         .filter(|(_, binding)| !binding.trim().is_empty())
         .map(|(command, binding)| {
+            let mut context = "MuxtWorkspace";
+            if command == WorkspaceCommand::Copy.id()
+                && let Ok(key) = gpui::Keystroke::parse(binding.trim())
+                && key.key == "c"
+            {
+                if key.modifiers == gpui::Modifiers::control() {
+                    // Leave Ctrl+C to the PTY when the terminal has nothing to copy.
+                    context =
+                        "MuxtWorkspace && !MuxtFilePane && (!GuicTerminal || TerminalSelection)";
+                } else if key.modifiers == gpui::Modifiers::secondary_key() {
+                    // The file pane handles its own native file-copy shortcut.
+                    context = "MuxtWorkspace && !MuxtFilePane";
+                }
+            }
             KeyBinding::new(
                 binding,
                 InvokeCommand {
                     command: command.clone(),
                 },
-                Some("MuxtWorkspace"),
+                Some(context),
             )
         })
         .collect()
@@ -12489,6 +12507,95 @@ mod tests {
             assert!(this.search_error.is_none());
             assert!(this.search_deadline.is_none());
             this.terminate_all_sessions();
+        });
+    }
+
+    #[gpui::test]
+    fn default_clipboard_shortcuts_route_to_the_focused_terminal(cx: &mut TestAppContext) {
+        use muxt_terminal::TerminalPosition;
+
+        cx.update(guic::init);
+        let root = tempfile::tempdir().expect("workspace");
+        let settings = AppSettings {
+            default_profile: "missing-clipboard-test-shell".into(),
+            ..AppSettings::default()
+        };
+        cx.update(|cx| apply_workspace_key_bindings(&settings, cx));
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            TerminalWorkspace::new(settings, None, root.path().join("workspace.json"), cx)
+        });
+        cx.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_pane()
+                .expect("pane")
+                .focus
+                .clone()
+                .focus(window, cx);
+        });
+        let (copy, paste) = if cfg!(target_os = "macos") {
+            ("cmd-c", "cmd-v")
+        } else if cfg!(target_os = "linux") {
+            ("ctrl-shift-c", "ctrl-shift-v")
+        } else {
+            ("ctrl-c", "ctrl-v")
+        };
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let pane = workspace.read(cx).active_pane().expect("pane");
+            let copy_action = InvokeCommand {
+                command: WorkspaceCommand::Copy.id().into(),
+            };
+            assert!(
+                window
+                    .bindings_for_action_in(&copy_action, &pane.focus)
+                    .iter()
+                    .all(|binding| {
+                        binding.keystrokes()[0].modifiers() != &Modifiers::control()
+                    }),
+                "Ctrl+C must reach the terminal when nothing is selected"
+            );
+        });
+        workspace.update(cx, |workspace, cx| {
+            let pane = workspace.active_pane().expect("pane");
+            let mut model = pane.model.borrow_mut();
+            model.write("\x1b[2J\x1b[Hone\r\ntwo");
+            model.set_selection(TerminalSelection::new(
+                TerminalPosition { row: 0, column: 0 },
+                TerminalPosition { row: 1, column: 2 },
+            ));
+            cx.notify();
+        });
+        #[cfg(target_os = "linux")]
+        {
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("previous\nclipboard".into()));
+            });
+            cx.simulate_keystrokes("ctrl-c ctrl-v");
+            workspace.update(cx, |workspace, cx| {
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("previous\nclipboard")
+                );
+                assert!(workspace.pending_confirmation.is_none());
+            });
+        }
+        cx.simulate_keystrokes(copy);
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("one\ntwo")
+            );
+        });
+        cx.simulate_keystrokes(paste);
+        workspace.update(cx, |workspace, _| {
+            assert!(matches!(&workspace.pending_confirmation,
+                Some(PendingConfirmation::Paste { pane_id, text })
+                    if pane_id == &workspace.active_pane_id && text == "one\ntwo"));
         });
     }
 
