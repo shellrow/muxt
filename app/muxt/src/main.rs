@@ -30,10 +30,10 @@ use gpui::{
 };
 use guic::core::{AccessibilityElementExt as _, AccessibilityProps, Role};
 use guic::prelude::{
-    Button, ComponentSize, ContextMenu, Dialog, DockAxis, DockCommand, DockDragPayload,
-    DockDropTarget, DockDropZone, DockLayout, DockNode, DockPlacement, DockSplitResize,
-    DockStackSelection, DockTab, DockTabSelection, DockTabs, Label, Menu as GuicMenu,
-    MenuItem as GuicMenuItem, Root, TextInput,
+    Button, ComponentSize, Dialog, DockAxis, DockCommand, DockDragPayload, DockDropTarget,
+    DockDropZone, DockLayout, DockNode, DockPlacement, DockSplitResize, DockStackSelection,
+    DockTab, DockTabSelection, DockTabs, Label, Menu as GuicMenu, MenuItem as GuicMenuItem, Root,
+    TextInput,
 };
 use muxt_terminal::{
     LocalPtySession, SharedTerminalModel, Terminal, TerminalCursorStyle, TerminalExitStatus,
@@ -3181,10 +3181,10 @@ impl TerminalWorkspace {
             Self::create_workspace_name_input(self.workspace_name_value.clone(), cx);
         self.workspace_name_prompt = Some(prompt);
         cx.notify();
-        let input = self.workspace_name_input.clone();
-        window.on_next_frame(move |window, cx| {
-            window.focus(&input.read(cx).focus_handle(cx), cx);
-        });
+        self.workspace_name_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
     }
 
     fn active_named_workspace(&self) -> Option<&NamedWorkspace> {
@@ -3546,9 +3546,8 @@ impl TerminalWorkspace {
             self.search_open = false;
             self.focus_active_terminal_next_frame(window, cx);
             cx.notify();
-        } else if self.pending_confirmation.take().is_some() {
-            self.focus_active_terminal_next_frame(window, cx);
-            cx.notify();
+        } else if self.pending_confirmation.is_some() {
+            self.cancel_confirmation(window, cx);
         } else if self.profile_dialog.is_some() {
             self.cancel_profile_dialog(window, cx);
         } else if self.remote_protocol.take().is_some() {
@@ -3563,9 +3562,8 @@ impl TerminalWorkspace {
             self.rename_open = false;
             self.focus_active_terminal_next_frame(window, cx);
             cx.notify();
-        } else if self.sftp_prompt.take().is_some() {
-            self.sftp_focus.focus(window, cx);
-            cx.notify();
+        } else if self.take_sftp_prompt(window, cx).is_some() {
+            return true;
         } else if self.info_dialog == Some(InfoDialog::LocalFiles) {
             self.dismiss_local_files(window, cx);
         } else if self.info_dialog == Some(InfoDialog::SftpBrowser) {
@@ -3599,12 +3597,10 @@ impl TerminalWorkspace {
         self.rename_input = Self::create_rename_input(title, cx);
         self.rename_open = true;
         cx.notify();
-        cx.on_next_frame(window, |this, window, cx| {
-            if this.rename_open {
-                let focus = this.rename_input.read(cx).focus_handle(cx);
-                window.focus(&focus, cx);
-            }
-        });
+        self.rename_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
     }
 
     fn commit_tab_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4229,14 +4225,28 @@ impl TerminalWorkspace {
         self.sftp_input = Self::create_sftp_input(initial_value, cx);
         self.sftp_prompt = Some(prompt);
         cx.notify();
-        let input = self.sftp_input.clone();
-        window.on_next_frame(move |window, cx| {
-            window.focus(&input.read(cx).focus_handle(cx), cx);
-        });
+        self.sftp_input.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    fn take_sftp_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<SftpPrompt> {
+        let prompt = self.sftp_prompt.take()?;
+        let side = match prompt {
+            SftpPrompt::LocalRename(_) | SftpPrompt::LocalCreateDirectory(_) => {
+                sftp_explorer::Side::Local
+            }
+            SftpPrompt::Rename(_) | SftpPrompt::CreateDirectory => sftp_explorer::Side::Remote,
+        };
+        self.focus_sftp_explorer(side, window, cx);
+        cx.notify();
+        Some(prompt)
     }
 
     fn commit_sftp_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.sftp_prompt.take() else {
+        let Some(prompt) = self.take_sftp_prompt(window, cx) else {
             return;
         };
         let Some(browser) = self.sftp_browser.as_ref() else {
@@ -4269,7 +4279,6 @@ impl TerminalWorkspace {
                 cx.notify();
             }
         }
-        let _ = window;
     }
 
     fn run_sftp_mutation(&mut self, operation: SftpOperation, cx: &mut Context<Self>) {
@@ -4864,10 +4873,10 @@ impl TerminalWorkspace {
             Self::create_remote_input(String::new(), placeholder, accessible_label, cx);
         self.remote_protocol = Some(protocol);
         cx.notify();
-        let input = self.remote_input.clone();
-        window.on_next_frame(move |window, cx| {
-            window.focus(&input.read(cx).focus_handle(cx), cx);
-        });
+        self.remote_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
     }
 
     fn run_task(&mut self, profile_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -5575,25 +5584,27 @@ impl Render for TerminalWorkspace {
         let command_palette = self.command_palette.clone();
         let terminal_font_size = self.terminal_font_size;
         let blink_visible = self.settings.reduced_motion || self.blink_visible;
-        let context_menu = self.context_menu.clone();
-        let context_menu_focus = self.context_menu_focus.clone();
         let navigator = if self.navigator_visible {
             self.render_sidebar(cx)
         } else {
             div().into_any_element()
         };
-        let terminal_context_menu = self.context_menu.as_ref().and_then(|state| {
-            let WorkspaceContextTarget::Terminal(pane_id) = &state.target else {
-                return None;
+        let workspace_context_menu = self.context_menu.as_ref().and_then(|state| {
+            let menu = match &state.target {
+                WorkspaceContextTarget::Terminal(id) => {
+                    terminal_context_menu(panes.iter().find(|pane| pane.id == *id)?)
+                }
+                WorkspaceContextTarget::Tab(selection) => {
+                    let tabs = find_stack(self.layout.root(), selection.stack_id())?;
+                    tab_context_menu(tabs, selection.tab_id(), panes.len())?
+                }
             };
-            panes.iter().find(|pane| pane.id == *pane_id).map(|pane| {
-                render_terminal_context_menu(
-                    state,
-                    pane,
-                    context_menu_router.clone(),
-                    context_menu_focus.clone(),
-                )
-            })
+            Some(render_workspace_context_menu(
+                state.anchor,
+                menu,
+                context_menu_router.clone(),
+                self.context_menu_focus.clone(),
+            ))
         });
         let workspace_body = if self.pane_zoomed {
             render_terminal_body(
@@ -5617,9 +5628,7 @@ impl Render for TerminalWorkspace {
                 blink_visible,
                 &self.active_pane_id,
                 self.pane_zoomed,
-                context_menu,
                 context_menu_router,
-                context_menu_focus,
                 &theme,
             )
         };
@@ -5718,11 +5727,18 @@ impl Render for TerminalWorkspace {
                                 .min_h_0()
                                 .child(workspace_body),
                         )
-                        .child(self.render_status(cx))
-                        .child(self.render_dialog(window, cx)),
+                        .child(self.render_status(cx)),
                 ),
             );
-        if let Some(menu) = terminal_context_menu {
+        root = root.child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(self.render_info_dialog(window, cx))
+                .child(self.render_prompt(window, cx))
+                .child(self.render_confirmation(cx)),
+        );
+        if let Some(menu) = workspace_context_menu {
             root = root.child(menu);
         }
         if palette_open {
@@ -5927,7 +5943,7 @@ impl TerminalWorkspace {
                 }
                 workspace.update(cx, |this, cx| this.close_toolbar_menu(window, cx));
             })
-            .child(menu)
+            .child(ScrollableMenu(menu))
             .into_any_element()
     }
 
@@ -6821,7 +6837,29 @@ impl TerminalWorkspace {
         header.into_any_element()
     }
 
-    fn render_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn cancel_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.pending_confirmation.take() {
+            Some(PendingConfirmation::DeleteLocal(_)) => {
+                self.focus_sftp_explorer(sftp_explorer::Side::Local, window, cx)
+            }
+            Some(PendingConfirmation::DeleteRemote(_)) => {
+                self.focus_sftp_explorer(sftp_explorer::Side::Remote, window, cx)
+            }
+            Some(PendingConfirmation::ImportSettings { .. })
+                if self.info_dialog == Some(InfoDialog::Settings) =>
+            {
+                self.settings_search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            }
+            Some(PendingConfirmation::DeleteProfile(_)) => self.focus_profile_dialog(window, cx),
+            _ => self.focus_active_terminal_next_frame(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn render_confirmation(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(confirmation) = &self.pending_confirmation {
             let selection = match confirmation {
                 PendingConfirmation::ImportSettings { file, .. } => Some(file.clone()),
@@ -7010,6 +7048,12 @@ impl TerminalWorkspace {
                                         cx,
                                     );
                                 }
+                                if this.info_dialog == Some(InfoDialog::Settings) {
+                                    this.settings_search_input
+                                        .read(cx)
+                                        .focus_handle(cx)
+                                        .focus(window, cx);
+                                }
                             }
                             PendingConfirmation::DeleteProfile(profile_id) => {
                                 this.delete_profile(&profile_id, cx);
@@ -7056,32 +7100,14 @@ impl TerminalWorkspace {
                     }
                     cx.notify();
                 }))
-                .on_cancel(cx.listener(|this, _, window, cx| {
-                    match this.pending_confirmation.take() {
-                        Some(PendingConfirmation::DeleteLocal(_)) => {
-                            this.focus_sftp_explorer(sftp_explorer::Side::Local, window, cx)
-                        }
-                        Some(PendingConfirmation::DeleteRemote(_)) => {
-                            this.focus_sftp_explorer(sftp_explorer::Side::Remote, window, cx)
-                        }
-                        Some(PendingConfirmation::ImportSettings { .. })
-                            if this.info_dialog == Some(InfoDialog::Settings) =>
-                        {
-                            this.settings_search_input
-                                .read(cx)
-                                .focus_handle(cx)
-                                .focus(window, cx);
-                        }
-                        Some(PendingConfirmation::DeleteProfile(_)) => {
-                            this.focus_profile_dialog(window, cx)
-                        }
-                        _ => this.focus_active_terminal_next_frame(window, cx),
-                    }
-                    cx.notify();
-                }))
+                .on_cancel(cx.listener(|this, _, window, cx| this.cancel_confirmation(window, cx)))
                 .into_any_element();
         }
-        if let Some(prompt) = self.sftp_prompt.clone() {
+        gpui::Empty.into_any_element()
+    }
+
+    fn render_prompt(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(prompt) = &self.sftp_prompt {
             let create = matches!(
                 prompt,
                 SftpPrompt::CreateDirectory | SftpPrompt::LocalCreateDirectory(_)
@@ -7094,6 +7120,7 @@ impl TerminalWorkspace {
                     "Rename item"
                 })
                 .description("Enter a file or folder name without path separators.")
+                .autofocus_target(self.sftp_input.read(cx).focus_handle(cx))
                 .content(self.sftp_input.clone())
                 .primary_label(if create { "Create" } else { "Rename" })
                 .secondary_label("Cancel")
@@ -7101,9 +7128,8 @@ impl TerminalWorkspace {
                 .on_confirm(cx.listener(|this, _, window, cx| {
                     this.commit_sftp_prompt(window, cx);
                 }))
-                .on_cancel(cx.listener(|this, _, _, cx| {
-                    this.sftp_prompt = None;
-                    cx.notify();
+                .on_cancel(cx.listener(|this, _, window, cx| {
+                    this.take_sftp_prompt(window, cx);
                 }))
                 .into_any_element();
         }
@@ -7116,6 +7142,7 @@ impl TerminalWorkspace {
                     "Rename workspace"
                 })
                 .description("Names are stored in settings; terminal content and command input are never included in snapshots.")
+                .autofocus_target(self.workspace_name_input.read(cx).focus_handle(cx))
                 .content(self.workspace_name_input.clone())
                 .primary_label(if prompt == WorkspaceNamePrompt::Create { "Create" } else { "Rename" })
                 .secondary_label("Cancel")
@@ -7135,6 +7162,7 @@ impl TerminalWorkspace {
                 .open(true)
                 .title("Rename tab")
                 .description("Choose a concise name of up to 128 characters.")
+                .autofocus_target(self.rename_input.read(cx).focus_handle(cx))
                 .content(self.rename_input.clone())
                 .primary_label("Rename")
                 .secondary_label("Cancel")
@@ -7167,6 +7195,7 @@ impl TerminalWorkspace {
                     RemoteProtocol::Project => "Enter an existing project directory. It opens in a separately persisted window.",
                     RemoteProtocol::Ssh | RemoteProtocol::Sftp => "Enter user@host, host:port, or user@[IPv6]:port. OpenSSH retains authority over authentication and host trust.",
                 })
+                .autofocus_target(self.remote_input.read(cx).focus_handle(cx))
                 .content(self.remote_input.clone())
                 .primary_label(if protocol == RemoteProtocol::Project { "Open" } else { "Connect" })
                 .secondary_label("Cancel")
@@ -7181,6 +7210,10 @@ impl TerminalWorkspace {
                 }))
                 .into_any_element();
         }
+        gpui::Empty.into_any_element()
+    }
+
+    fn render_info_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(dialog) = self.info_dialog else {
             return div().into_any_element();
         };
@@ -8211,9 +8244,7 @@ fn render_compact_dock_node(
     blink_visible: bool,
     active_pane_id: &SharedString,
     pane_zoomed: bool,
-    context_menu: Option<WorkspaceContextMenuState>,
     context_menu_router: ContextMenuRouter,
-    context_menu_focus: FocusHandle,
     theme: &guic::tokens::Theme,
 ) -> AnyElement {
     render_compact_dock_node_at_path(
@@ -8228,9 +8259,7 @@ fn render_compact_dock_node(
         blink_visible,
         active_pane_id,
         pane_zoomed,
-        context_menu,
         context_menu_router,
-        context_menu_focus,
         theme,
         Vec::new(),
     )
@@ -8249,9 +8278,7 @@ fn render_compact_dock_node_at_path(
     blink_visible: bool,
     active_pane_id: &SharedString,
     pane_zoomed: bool,
-    context_menu: Option<WorkspaceContextMenuState>,
     context_menu_router: ContextMenuRouter,
-    context_menu_focus: FocusHandle,
     theme: &guic::tokens::Theme,
     path: Vec<bool>,
 ) -> AnyElement {
@@ -8267,9 +8294,7 @@ fn render_compact_dock_node_at_path(
             blink_visible,
             active_pane_id,
             pane_zoomed,
-            context_menu,
             context_menu_router,
-            context_menu_focus,
             theme,
         ),
         DockNode::Split {
@@ -8305,9 +8330,7 @@ fn render_compact_dock_node_at_path(
                 blink_visible,
                 active_pane_id,
                 pane_zoomed,
-                context_menu.clone(),
                 context_menu_router.clone(),
-                context_menu_focus.clone(),
                 theme,
                 first_path,
             );
@@ -8323,9 +8346,7 @@ fn render_compact_dock_node_at_path(
                 blink_visible,
                 active_pane_id,
                 pane_zoomed,
-                context_menu,
                 context_menu_router,
-                context_menu_focus,
                 theme,
                 second_path,
             );
@@ -8617,9 +8638,7 @@ fn render_compact_tab_stack(
     blink_visible: bool,
     active_pane_id: &SharedString,
     pane_zoomed: bool,
-    context_menu: Option<WorkspaceContextMenuState>,
     context_menu_router: ContextMenuRouter,
-    context_menu_focus: FocusHandle,
     theme: &guic::tokens::Theme,
 ) -> AnyElement {
     let active_index = tabs.active_tab_index();
@@ -8817,101 +8836,20 @@ fn render_compact_tab_stack(
                         }),
                 );
             }
-            let tab_position = index;
-            let close_others_disabled = tabs
-                .tabs()
-                .iter()
-                .all(|candidate| candidate.id() == tab.id() || candidate.is_pinned());
-            let close_right_disabled = tabs
-                .tabs()
-                .iter()
-                .skip(tab_position + 1)
-                .all(DockTab::is_pinned);
-            let tab_is_pinned = tab.is_pinned();
-            let menu_open = context_menu.as_ref().is_some_and(|state| {
-                matches!(
-                    &state.target,
-                    WorkspaceContextTarget::Tab(selection)
-                        if selection.stack_id() == tabs.id() && selection.tab_id() == tab.id()
-                )
-            });
-            let anchor = context_menu
-                .as_ref()
-                .filter(|_| menu_open)
-                .map_or_else(|| gpui::point(px(0.0), px(0.0)), |state| state.anchor);
-            let request_router = context_menu_router.clone();
-            let request_selection = DockTabSelection::new(tabs.id().clone(), tab.id().clone());
-            let activate_router = context_menu_router.clone();
-            let close_router = context_menu_router.clone();
-            let menu = ContextMenu::new(
-                format!("terminal-tab-context-{}-{}", tabs.id(), tab.id()),
-                chip,
+            let router = context_menu_router.clone();
+            let selection = DockTabSelection::new(tabs.id().clone(), tab.id().clone());
+            strip.child(
+                chip.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    router(
+                        &WorkspaceContextMenuEvent::Open {
+                            target: WorkspaceContextTarget::Tab(selection.clone()),
+                            anchor: event.position,
+                        },
+                        window,
+                        cx,
+                    );
+                }),
             )
-            .items(vec![
-                GuicMenuItem::new(WorkspaceCommand::DuplicateTab.id(), "Duplicate Tab"),
-                GuicMenuItem::new(WorkspaceCommand::RenameTab.id(), "Rename Tab…"),
-                GuicMenuItem::new(
-                    WorkspaceCommand::TogglePinTab.id(),
-                    if tab_is_pinned {
-                        "Unpin Tab"
-                    } else {
-                        "Pin Tab"
-                    },
-                ),
-                GuicMenuItem::separator(),
-                GuicMenuItem::new(WorkspaceCommand::SplitRight.id(), "Split Right"),
-                GuicMenuItem::new(WorkspaceCommand::SplitDown.id(), "Split Down"),
-                GuicMenuItem::new(WorkspaceCommand::MoveTabLeft.id(), "Move Left")
-                    .disabled(tab_position == 0),
-                GuicMenuItem::new(WorkspaceCommand::MoveTabRight.id(), "Move Right")
-                    .disabled(tab_position + 1 >= tabs.tabs().len()),
-                GuicMenuItem::new(
-                    WorkspaceCommand::MoveTabToPreviousPane.id(),
-                    "Move to Previous Pane",
-                ),
-                GuicMenuItem::new(
-                    WorkspaceCommand::MoveTabToNextPane.id(),
-                    "Move to Next Pane",
-                ),
-                GuicMenuItem::separator(),
-                GuicMenuItem::new(WorkspaceCommand::ClosePane.id(), "Close Tab")
-                    .disabled(tab_is_pinned || panes.len() <= 1)
-                    .danger(true),
-                GuicMenuItem::new(WorkspaceCommand::CloseOtherTabs.id(), "Close Other Tabs")
-                    .disabled(close_others_disabled),
-                GuicMenuItem::new(
-                    WorkspaceCommand::CloseTabsRight.id(),
-                    "Close Tabs to the Right",
-                )
-                .disabled(close_right_disabled),
-                GuicMenuItem::new(WorkspaceCommand::ReopenClosedTab.id(), "Reopen Closed Tab"),
-            ])
-            .open(menu_open)
-            .anchor(anchor)
-            .focusable(context_menu_focus.clone())
-            .on_request(move |position, window, cx| {
-                request_router(
-                    &WorkspaceContextMenuEvent::Open {
-                        target: WorkspaceContextTarget::Tab(request_selection.clone()),
-                        anchor: *position,
-                    },
-                    window,
-                    cx,
-                );
-            })
-            .on_activate(move |command_id, window, cx| {
-                activate_router(&WorkspaceContextMenuEvent::Close, window, cx);
-                window.dispatch_action(
-                    Box::new(InvokeCommand {
-                        command: command_id.to_string(),
-                    }),
-                    cx,
-                );
-            })
-            .on_close(move |window, cx| {
-                close_router(&WorkspaceContextMenuEvent::Close, window, cx);
-            });
-            strip.child(menu)
         },
     );
     let body = tabs.active().map_or_else(
@@ -9147,12 +9085,71 @@ fn render_terminal_body(
         .into_any_element()
 }
 
-fn render_terminal_context_menu(
-    state: &WorkspaceContextMenuState,
-    pane: &PaneRenderState,
-    router: ContextMenuRouter,
-    focus: FocusHandle,
-) -> AnyElement {
+fn tab_context_menu(tabs: &DockTabs, tab_id: &str, pane_count: usize) -> Option<GuicMenu> {
+    let tab_position = tabs
+        .tabs()
+        .iter()
+        .position(|tab| tab.id().as_ref() == tab_id)?;
+    let tab = &tabs.tabs()[tab_position];
+    let tab_is_pinned = tab.is_pinned();
+    let close_others_disabled = tabs
+        .tabs()
+        .iter()
+        .all(|candidate| candidate.id() == tab.id() || candidate.is_pinned());
+    let close_right_disabled = tabs
+        .tabs()
+        .iter()
+        .skip(tab_position + 1)
+        .all(DockTab::is_pinned);
+    Some(
+        GuicMenu::new(format!(
+            "terminal-tab-context-{}-{}-menu",
+            tabs.id(),
+            tab.id()
+        ))
+        .items(vec![
+            GuicMenuItem::new(WorkspaceCommand::DuplicateTab.id(), "Duplicate Tab"),
+            GuicMenuItem::new(WorkspaceCommand::RenameTab.id(), "Rename Tab…"),
+            GuicMenuItem::new(
+                WorkspaceCommand::TogglePinTab.id(),
+                if tab_is_pinned {
+                    "Unpin Tab"
+                } else {
+                    "Pin Tab"
+                },
+            ),
+            GuicMenuItem::separator(),
+            GuicMenuItem::new(WorkspaceCommand::SplitRight.id(), "Split Right"),
+            GuicMenuItem::new(WorkspaceCommand::SplitDown.id(), "Split Down"),
+            GuicMenuItem::new(WorkspaceCommand::MoveTabLeft.id(), "Move Left")
+                .disabled(tab_position == 0),
+            GuicMenuItem::new(WorkspaceCommand::MoveTabRight.id(), "Move Right")
+                .disabled(tab_position + 1 >= tabs.tabs().len()),
+            GuicMenuItem::new(
+                WorkspaceCommand::MoveTabToPreviousPane.id(),
+                "Move to Previous Pane",
+            ),
+            GuicMenuItem::new(
+                WorkspaceCommand::MoveTabToNextPane.id(),
+                "Move to Next Pane",
+            ),
+            GuicMenuItem::separator(),
+            GuicMenuItem::new(WorkspaceCommand::ClosePane.id(), "Close Tab")
+                .disabled(tab_is_pinned || pane_count <= 1)
+                .danger(true),
+            GuicMenuItem::new(WorkspaceCommand::CloseOtherTabs.id(), "Close Other Tabs")
+                .disabled(close_others_disabled),
+            GuicMenuItem::new(
+                WorkspaceCommand::CloseTabsRight.id(),
+                "Close Tabs to the Right",
+            )
+            .disabled(close_right_disabled),
+            GuicMenuItem::new(WorkspaceCommand::ReopenClosedTab.id(), "Reopen Closed Tab"),
+        ]),
+    )
+}
+
+fn terminal_context_menu(pane: &PaneRenderState) -> GuicMenu {
     let selected_text = pane.model.borrow().selected_text();
     let has_selection = selected_text.as_ref().is_some_and(|text| !text.is_empty());
     let has_selected_link = pane.hovered_link.is_some()
@@ -9161,39 +9158,71 @@ fn render_terminal_context_menu(
             .and_then(validated_http_url)
             .is_some();
     let pane_id = &pane.id;
+    GuicMenu::new(format!("terminal-context-{pane_id}-menu")).items(vec![
+        GuicMenuItem::new(WorkspaceCommand::Copy.id(), "Copy").disabled(!has_selection),
+        GuicMenuItem::new(WorkspaceCommand::Paste.id(), "Paste"),
+        GuicMenuItem::new(WorkspaceCommand::SelectAll.id(), "Select All"),
+        GuicMenuItem::new(WorkspaceCommand::ClearSelection.id(), "Clear Selection"),
+        GuicMenuItem::new(WorkspaceCommand::ClearTerminal.id(), "Clear Terminal"),
+        GuicMenuItem::new(WorkspaceCommand::SearchSelection.id(), "Find Selection")
+            .disabled(!has_selection),
+        GuicMenuItem::new(WorkspaceCommand::Search.id(), "Find…"),
+        GuicMenuItem::new(
+            WorkspaceCommand::ScrollToBottom.id(),
+            "Jump to Latest Output",
+        ),
+        GuicMenuItem::separator(),
+        GuicMenuItem::new(
+            WorkspaceCommand::OpenSelectedLink.id(),
+            "Open Selected Link",
+        )
+        .disabled(!has_selected_link),
+        GuicMenuItem::new(
+            WorkspaceCommand::CopySelectedLink.id(),
+            "Copy Selected Link",
+        )
+        .disabled(!has_selected_link),
+        GuicMenuItem::separator(),
+        GuicMenuItem::new(WorkspaceCommand::SplitRight.id(), "Split Right"),
+        GuicMenuItem::new(WorkspaceCommand::SplitDown.id(), "Split Down"),
+        GuicMenuItem::new(WorkspaceCommand::DuplicateTab.id(), "Duplicate Tab"),
+        GuicMenuItem::new(WorkspaceCommand::ClosePane.id(), "Close Tab").danger(true),
+    ])
+}
+
+#[derive(gpui::IntoElement)]
+struct ScrollableMenu(GuicMenu);
+
+impl gpui::RenderOnce for ScrollableMenu {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let inset = window.client_inset().unwrap_or_default() * 2.0 + px(16.0);
+        div()
+            .id("menu-scroll")
+            .debug_selector(|| "menu-scroll".into())
+            .max_h((viewport.height - inset).max(px(1.0)))
+            .max_w((viewport.width - inset).max(px(1.0)))
+            .overflow_y_scroll()
+            .occlude()
+            .child(self.0)
+    }
+}
+
+fn anchored_context_menu(anchor: Point<Pixels>, menu: GuicMenu) -> impl IntoElement {
+    gpui::anchored()
+        .position(anchor)
+        .child(ScrollableMenu(menu))
+}
+
+fn render_workspace_context_menu(
+    anchor: Point<Pixels>,
+    menu: GuicMenu,
+    router: ContextMenuRouter,
+    focus: FocusHandle,
+) -> AnyElement {
     let close_router = router.clone();
     let activate_router = router.clone();
-    let menu = GuicMenu::new(format!("terminal-context-{pane_id}-menu"))
-        .items(vec![
-            GuicMenuItem::new(WorkspaceCommand::Copy.id(), "Copy").disabled(!has_selection),
-            GuicMenuItem::new(WorkspaceCommand::Paste.id(), "Paste"),
-            GuicMenuItem::new(WorkspaceCommand::SelectAll.id(), "Select All"),
-            GuicMenuItem::new(WorkspaceCommand::ClearSelection.id(), "Clear Selection"),
-            GuicMenuItem::new(WorkspaceCommand::ClearTerminal.id(), "Clear Terminal"),
-            GuicMenuItem::new(WorkspaceCommand::SearchSelection.id(), "Find Selection")
-                .disabled(!has_selection),
-            GuicMenuItem::new(WorkspaceCommand::Search.id(), "Find…"),
-            GuicMenuItem::new(
-                WorkspaceCommand::ScrollToBottom.id(),
-                "Jump to Latest Output",
-            ),
-            GuicMenuItem::separator(),
-            GuicMenuItem::new(
-                WorkspaceCommand::OpenSelectedLink.id(),
-                "Open Selected Link",
-            )
-            .disabled(!has_selected_link),
-            GuicMenuItem::new(
-                WorkspaceCommand::CopySelectedLink.id(),
-                "Copy Selected Link",
-            )
-            .disabled(!has_selected_link),
-            GuicMenuItem::separator(),
-            GuicMenuItem::new(WorkspaceCommand::SplitRight.id(), "Split Right"),
-            GuicMenuItem::new(WorkspaceCommand::SplitDown.id(), "Split Down"),
-            GuicMenuItem::new(WorkspaceCommand::DuplicateTab.id(), "Duplicate Tab"),
-            GuicMenuItem::new(WorkspaceCommand::ClosePane.id(), "Close Tab").danger(true),
-        ])
+    let menu = menu
         .min_width(180.0)
         .focusable(focus)
         .on_activate(move |command_id, window, cx| {
@@ -9221,14 +9250,7 @@ fn render_terminal_context_menu(
                     cx.stop_propagation();
                 },
             ))
-            .child(
-                div()
-                    .absolute()
-                    .left(state.anchor.x)
-                    .top(state.anchor.y)
-                    .occlude()
-                    .child(menu),
-            ),
+            .child(anchored_context_menu(anchor, menu)),
         guic::core::OverlayPriority::MODAL,
     )
 }
@@ -13265,6 +13287,70 @@ mod tests {
                     .as_deref(),
                 Some("beta")
             );
+        });
+    }
+
+    #[gpui::test]
+    fn context_menus_fit_at_window_edges_and_scroll_in_short_windows(cx: &mut TestAppContext) {
+        cx.update(guic::init);
+        let directory = tempfile::tempdir().expect("fixture");
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            TerminalWorkspace::new(
+                AppSettings {
+                    default_profile: "missing-test-shell".into(),
+                    ..Default::default()
+                },
+                None,
+                directory.path().join("workspace.json"),
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(900.0), px(740.0)));
+        let terminal = cx
+            .debug_bounds("terminal-pane-terminal-1")
+            .expect("terminal");
+        let anchor = terminal.bottom_right() - gpui::point(px(2.0), px(2.0));
+        cx.simulate_mouse_down(anchor, MouseButton::Right, Modifiers::none());
+        let menu = cx.debug_bounds("menu-scroll").expect("terminal menu");
+        assert!(menu.right() <= anchor.x && menu.bottom() <= anchor.y);
+        assert!(menu.left() >= px(0.0) && menu.top() >= px(0.0));
+        cx.simulate_resize(size(px(480.0), px(280.0)));
+        let menu = cx
+            .debug_bounds("menu-scroll")
+            .expect("resized terminal menu");
+        assert!(menu.left() >= px(0.0) && menu.top() >= px(0.0));
+        assert!(menu.right() <= px(480.0) && menu.bottom() <= px(280.0));
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: menu.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-1000.0))),
+            ..Default::default()
+        });
+        let last = cx
+            .debug_bounds("guic-menu-terminal-context-terminal-1-menu-item-15")
+            .expect("last row");
+        assert!(menu.contains(&last.center()));
+        let split = cx
+            .debug_bounds("guic-menu-terminal-context-terminal-1-menu-item-13")
+            .expect("split down");
+        cx.simulate_click(split.center(), Modifiers::none());
+        workspace.update(cx, |this, _| assert_eq!(this.panes.len(), 2));
+        let stack = workspace.update(cx, |this, _| this.active_stack_id.clone());
+        let close = cx
+            .debug_bounds(&format!("compact-tab-close-{stack}-terminal-2"))
+            .expect("lower tab");
+        cx.simulate_mouse_down(close.center(), MouseButton::Right, Modifiers::none());
+        let menu = cx.debug_bounds("menu-scroll").expect("tab menu");
+        assert!(menu.left() >= px(0.0) && menu.top() >= px(0.0));
+        assert!(menu.right() <= px(480.0) && menu.bottom() <= px(280.0));
+        let rename = cx
+            .debug_bounds(&format!(
+                "guic-menu-terminal-tab-context-{stack}-terminal-2-menu-item-1"
+            ))
+            .expect("rename");
+        cx.simulate_click(rename.center(), Modifiers::none());
+        workspace.update(cx, |this, _| {
+            assert!(this.rename_open);
+            this.terminate_all_sessions();
         });
     }
 

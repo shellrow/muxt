@@ -1734,12 +1734,7 @@ impl TerminalWorkspace {
                         }),
                     ),
             )
-            .child(
-                gpui::anchored()
-                    .position(anchor)
-                    .snap_to_window()
-                    .child(div().occlude().child(menu)),
-            )
+            .child(anchored_context_menu(anchor, menu))
             .into_any_element()
     }
     pub(super) fn render_local_files(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2048,8 +2043,9 @@ impl TerminalWorkspace {
             ),
             guic::core::OverlayPriority::MODAL,
         );
-        let result = guic::core::OverlayFocus::new("local-files-focus", portal)
+        let explorer = guic::core::OverlayFocus::new("local-files-focus", portal)
             .autofocus(Some(self.local_ui.panes[side].focus.clone()));
+        let mut layers = div().absolute().inset_0().child(explorer);
         if let Some(prompt) = &self.local_ui.prompt {
             let (title, description, destructive) = match prompt {
                 Prompt::Create(true) => (
@@ -2086,7 +2082,7 @@ impl TerminalWorkspace {
                     true,
                 ),
             };
-            return Dialog::new("local-files-prompt")
+            let dialog = Dialog::new("local-files-prompt")
                 .open(true)
                 .title(title)
                 .description(description)
@@ -2158,10 +2154,10 @@ impl TerminalWorkspace {
                 .on_cancel(cx.listener(move |this, _, window, cx| {
                     this.apply_local_action("local.cancel_prompt", &side.to_string(), window, cx);
                 }))
-                .dismissible(true)
-                .into_any_element();
+                .dismissible(true);
+            layers = layers.child(dialog);
         }
-        result.into_any_element()
+        layers.into_any_element()
     }
 }
 
@@ -2299,6 +2295,7 @@ mod tests {
                 this.apply_local_action("local.new_file", "0", window, cx);
             });
         });
+        assert!(cx.debug_bounds("local-file-explorer").is_some());
         let input = cx
             .debug_bounds("guic-text-input-local-file-name")
             .expect("prompt content");

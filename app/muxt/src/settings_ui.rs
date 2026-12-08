@@ -328,7 +328,11 @@ impl TerminalWorkspace {
                     query.is_empty() && *category == self.settings_view.category
                 }))
                 .placeholder("Search results")
-                .expanded(self.settings_view.category_menu)
+                .expanded(
+                    self.settings_view.category_menu
+                        && self.profile_dialog.is_none()
+                        && self.pending_confirmation.is_none(),
+                )
                 .on_toggle(cx.listener(|this, open, _, cx| {
                     this.settings_view.category_menu = *open;
                     cx.notify();
@@ -1233,6 +1237,7 @@ mod tests {
                 cx.debug_bounds("guic-text-input-remote-profile-name")
                     .is_some()
             );
+            assert!(cx.debug_bounds("settings-card").is_some());
             if close == "escape" {
                 cx.simulate_keystrokes("escape");
             } else {
@@ -1255,6 +1260,7 @@ mod tests {
             });
             for close in ["Save", "Cancel"] {
                 click(cx, "guic-button-remote-profile-edit-first");
+                assert!(cx.debug_bounds("remote-profile-list").is_some());
                 click(cx, &format!("guic-button-{close}"));
                 assert!(cx.debug_bounds("remote-profile-list").is_some());
             }

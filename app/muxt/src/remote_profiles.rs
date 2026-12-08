@@ -337,11 +337,18 @@ impl TerminalWorkspace {
         let scroll_height = (window.viewport_size().height - px(240.0))
             .max(px(80.0))
             .min(px(420.0));
-        let mut content = div().flex().flex_col().gap_2();
-        if let Some(error) = &state.error {
-            content = content.child(Label::new(error.clone()));
-        }
-        if let Some(editor) = &state.editor {
+        let content = |show_error: bool| {
+            div().flex().flex_col().gap_2().children(
+                state
+                    .error
+                    .as_ref()
+                    .filter(|_| show_error)
+                    .cloned()
+                    .map(Label::new),
+            )
+        };
+        let editor = state.editor.as_ref().map(|editor| {
+            let mut content = content(true);
             for (label, input) in [
                 ("Profile name", &editor.name),
                 (
@@ -363,7 +370,7 @@ impl TerminalWorkspace {
                         .child(input.clone()),
                 );
             }
-            return Dialog::new("remote-profile-editor")
+            Dialog::new("remote-profile-editor")
                 .open(true)
                 .title(if editor.original.is_some() {
                     "Edit Remote Profile"
@@ -386,8 +393,12 @@ impl TerminalWorkspace {
                 .on_cancel(
                     cx.listener(|this, _, window, cx| this.cancel_profile_dialog(window, cx)),
                 )
-                .into_any_element();
+                .into_any_element()
+        });
+        if state.source == ProfileDialogSource::Settings {
+            return editor.unwrap_or_else(|| gpui::Empty.into_any_element());
         }
+        let mut content = content(editor.is_none());
         let query = state.filter.read(cx).current_value().trim().to_lowercase();
         let mut list = div()
             .id("remote-profile-list")
@@ -494,7 +505,7 @@ impl TerminalWorkspace {
             }));
         }
         content = content.child(state.filter.clone()).child(list);
-        Dialog::new("remote-profile-picker")
+        let picker = Dialog::new("remote-profile-picker")
             .open(true)
             .title(format!("Open {protocol}"))
             .description(format!(
@@ -507,7 +518,12 @@ impl TerminalWorkspace {
             .on_confirm(
                 cx.listener(|this, _, window, cx| this.edit_remote_profile(None, window, cx)),
             )
-            .on_cancel(cx.listener(|this, _, window, cx| this.cancel_profile_dialog(window, cx)))
+            .on_cancel(cx.listener(|this, _, window, cx| this.cancel_profile_dialog(window, cx)));
+        div()
+            .absolute()
+            .inset_0()
+            .child(picker)
+            .children(editor)
             .into_any_element()
     }
 }
