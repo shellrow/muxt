@@ -295,18 +295,12 @@ impl TerminalWorkspace {
                     .rounded_md()
                     .px_3()
                     .py_2()
-                    .border_l_2()
-                    .border_color(if selected {
-                        theme.primary()
-                    } else {
-                        theme.muted()
-                    })
                     .when(selected, |el| {
                         el.bg(theme.secondary())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                     })
                     .hover(|style| style.bg(theme.secondary()))
-                    .focus_visible(|style| style.border_color(theme.ring()))
+                    .focus_visible(|style| style.underline())
                     .child(category.title())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_settings_category(category, cx)
