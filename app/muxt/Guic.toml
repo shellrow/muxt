@@ -2,7 +2,7 @@ schema-version = 1
 
 [app]
 identifier = "com.foctal.muxt"
-product-name = "muxt"
+product-name = "Muxt"
 
 [build]
 package = "muxt"

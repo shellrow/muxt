@@ -10,6 +10,7 @@ mod local_history;
 mod local_ui;
 mod remote_profiles;
 mod settings;
+mod settings_ui;
 mod sftp;
 mod sftp_explorer;
 mod sftp_protocol;
@@ -29,10 +30,10 @@ use gpui::{
 };
 use guic::core::{AccessibilityElementExt as _, AccessibilityProps, Role};
 use guic::prelude::{
-    Button, ComponentSize, ContextMenu, Dialog, DockAxis, DockCommand, DockDragPayload,
-    DockDropTarget, DockDropZone, DockLayout, DockNode, DockPlacement, DockSplitResize,
-    DockStackSelection, DockTab, DockTabSelection, DockTabs, Label, Menu as GuicMenu,
-    MenuItem as GuicMenuItem, Root, TextInput,
+    Button, ComponentSize, Dialog, DockAxis, DockCommand, DockDragPayload, DockDropTarget,
+    DockDropZone, DockLayout, DockNode, DockPlacement, DockSplitResize, DockStackSelection,
+    DockTab, DockTabSelection, DockTabs, Label, Menu as GuicMenu, MenuItem as GuicMenuItem, Root,
+    TextInput,
 };
 use muxt_terminal::{
     LocalPtySession, SharedTerminalModel, Terminal, TerminalCursorStyle, TerminalExitStatus,
@@ -288,9 +289,16 @@ enum PendingConfirmation {
     Command(WorkspaceCommand),
     ClosePane(DockTabSelection),
     ClosePanes(Vec<DockTabSelection>),
-    Paste { pane_id: SharedString, text: String },
+    Paste {
+        pane_id: SharedString,
+        text: String,
+    },
     OpenLink(String),
     DeleteProfile(String),
+    ImportSettings {
+        file: String,
+        settings: Box<AppSettings>,
+    },
     RunTask(String),
     LaunchTemplate(String),
     SwitchWorkspace(String),
@@ -496,6 +504,7 @@ struct TerminalWorkspace {
     remote_protocol: Option<RemoteProtocol>,
     settings_search_input: Entity<TextInput>,
     settings_query: String,
+    settings_view: settings_ui::SettingsView,
     workspace_name_input: Entity<TextInput>,
     workspace_name_value: String,
     workspace_name_prompt: Option<WorkspaceNamePrompt>,
@@ -693,6 +702,7 @@ impl TerminalWorkspace {
             remote_protocol: None,
             settings_search_input,
             settings_query: String::new(),
+            settings_view: Default::default(),
             workspace_name_input,
             workspace_name_value: String::new(),
             workspace_name_prompt: None,
@@ -900,7 +910,7 @@ impl TerminalWorkspace {
         cx.new(|cx| {
             TextInput::search("settings-search", cx)
                 .placeholder("Search settings")
-                .accessible_label("Search settings sections")
+                .accessible_label("Search settings")
                 .size(ComponentSize::Small)
                 .full_width(true)
                 .value(value)
@@ -1334,7 +1344,7 @@ impl TerminalWorkspace {
     fn persist_workspace(&mut self, cx: &mut Context<Self>) -> bool {
         if self.workspace_lock.is_none() {
             self.status =
-                SharedString::from("Workspace save failed: another muxt process owns the snapshot");
+                SharedString::from("Workspace save failed: another Muxt process owns the snapshot");
             cx.notify();
             return false;
         }
@@ -2588,6 +2598,7 @@ impl TerminalWorkspace {
             WorkspaceCommand::ReopenClosedTab => self.reopen_closed_tab(cx),
             WorkspaceCommand::ShowSettings => {
                 self.settings_query.clear();
+                self.settings_view = Default::default();
                 self.settings_search_input = Self::create_settings_search_input(String::new(), cx);
                 self.info_dialog = Some(InfoDialog::Settings);
                 cx.notify();
@@ -2978,7 +2989,7 @@ impl TerminalWorkspace {
                 cx,
             ))),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("muxt".into()),
+                title: Some("Muxt".into()),
                 appears_transparent: cfg!(target_os = "windows"),
                 ..Default::default()
             }),
@@ -3065,7 +3076,7 @@ impl TerminalWorkspace {
                 .filter(|name| !name.is_empty())
                 .map_or_else(|| "Project".to_string(), str::to_string)
         });
-        let window_title = format!("{title} — muxt");
+        let window_title = format!("{title} — Muxt");
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -3170,10 +3181,10 @@ impl TerminalWorkspace {
             Self::create_workspace_name_input(self.workspace_name_value.clone(), cx);
         self.workspace_name_prompt = Some(prompt);
         cx.notify();
-        let input = self.workspace_name_input.clone();
-        window.on_next_frame(move |window, cx| {
-            window.focus(&input.read(cx).focus_handle(cx), cx);
-        });
+        self.workspace_name_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
     }
 
     fn active_named_workspace(&self) -> Option<&NamedWorkspace> {
@@ -3535,9 +3546,8 @@ impl TerminalWorkspace {
             self.search_open = false;
             self.focus_active_terminal_next_frame(window, cx);
             cx.notify();
-        } else if self.pending_confirmation.take().is_some() {
-            self.focus_active_terminal_next_frame(window, cx);
-            cx.notify();
+        } else if self.pending_confirmation.is_some() {
+            self.cancel_confirmation(window, cx);
         } else if self.profile_dialog.is_some() {
             self.cancel_profile_dialog(window, cx);
         } else if self.remote_protocol.take().is_some() {
@@ -3552,9 +3562,8 @@ impl TerminalWorkspace {
             self.rename_open = false;
             self.focus_active_terminal_next_frame(window, cx);
             cx.notify();
-        } else if self.sftp_prompt.take().is_some() {
-            self.sftp_focus.focus(window, cx);
-            cx.notify();
+        } else if self.take_sftp_prompt(window, cx).is_some() {
+            return true;
         } else if self.info_dialog == Some(InfoDialog::LocalFiles) {
             self.dismiss_local_files(window, cx);
         } else if self.info_dialog == Some(InfoDialog::SftpBrowser) {
@@ -3588,12 +3597,10 @@ impl TerminalWorkspace {
         self.rename_input = Self::create_rename_input(title, cx);
         self.rename_open = true;
         cx.notify();
-        cx.on_next_frame(window, |this, window, cx| {
-            if this.rename_open {
-                let focus = this.rename_input.read(cx).focus_handle(cx);
-                window.focus(&focus, cx);
-            }
-        });
+        self.rename_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
     }
 
     fn commit_tab_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4218,14 +4225,28 @@ impl TerminalWorkspace {
         self.sftp_input = Self::create_sftp_input(initial_value, cx);
         self.sftp_prompt = Some(prompt);
         cx.notify();
-        let input = self.sftp_input.clone();
-        window.on_next_frame(move |window, cx| {
-            window.focus(&input.read(cx).focus_handle(cx), cx);
-        });
+        self.sftp_input.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    fn take_sftp_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<SftpPrompt> {
+        let prompt = self.sftp_prompt.take()?;
+        let side = match prompt {
+            SftpPrompt::LocalRename(_) | SftpPrompt::LocalCreateDirectory(_) => {
+                sftp_explorer::Side::Local
+            }
+            SftpPrompt::Rename(_) | SftpPrompt::CreateDirectory => sftp_explorer::Side::Remote,
+        };
+        self.focus_sftp_explorer(side, window, cx);
+        cx.notify();
+        Some(prompt)
     }
 
     fn commit_sftp_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.sftp_prompt.take() else {
+        let Some(prompt) = self.take_sftp_prompt(window, cx) else {
             return;
         };
         let Some(browser) = self.sftp_browser.as_ref() else {
@@ -4258,7 +4279,6 @@ impl TerminalWorkspace {
                 cx.notify();
             }
         }
-        let _ = window;
     }
 
     fn run_sftp_mutation(&mut self, operation: SftpOperation, cx: &mut Context<Self>) {
@@ -4853,10 +4873,10 @@ impl TerminalWorkspace {
             Self::create_remote_input(String::new(), placeholder, accessible_label, cx);
         self.remote_protocol = Some(protocol);
         cx.notify();
-        let input = self.remote_input.clone();
-        window.on_next_frame(move |window, cx| {
-            window.focus(&input.read(cx).focus_handle(cx), cx);
-        });
+        self.remote_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
     }
 
     fn run_task(&mut self, profile_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -5564,25 +5584,27 @@ impl Render for TerminalWorkspace {
         let command_palette = self.command_palette.clone();
         let terminal_font_size = self.terminal_font_size;
         let blink_visible = self.settings.reduced_motion || self.blink_visible;
-        let context_menu = self.context_menu.clone();
-        let context_menu_focus = self.context_menu_focus.clone();
         let navigator = if self.navigator_visible {
             self.render_sidebar(cx)
         } else {
             div().into_any_element()
         };
-        let terminal_context_menu = self.context_menu.as_ref().and_then(|state| {
-            let WorkspaceContextTarget::Terminal(pane_id) = &state.target else {
-                return None;
+        let workspace_context_menu = self.context_menu.as_ref().and_then(|state| {
+            let menu = match &state.target {
+                WorkspaceContextTarget::Terminal(id) => {
+                    terminal_context_menu(panes.iter().find(|pane| pane.id == *id)?)
+                }
+                WorkspaceContextTarget::Tab(selection) => {
+                    let tabs = find_stack(self.layout.root(), selection.stack_id())?;
+                    tab_context_menu(tabs, selection.tab_id(), panes.len())?
+                }
             };
-            panes.iter().find(|pane| pane.id == *pane_id).map(|pane| {
-                render_terminal_context_menu(
-                    state,
-                    pane,
-                    context_menu_router.clone(),
-                    context_menu_focus.clone(),
-                )
-            })
+            Some(render_workspace_context_menu(
+                state.anchor,
+                menu,
+                context_menu_router.clone(),
+                self.context_menu_focus.clone(),
+            ))
         });
         let workspace_body = if self.pane_zoomed {
             render_terminal_body(
@@ -5606,9 +5628,7 @@ impl Render for TerminalWorkspace {
                 blink_visible,
                 &self.active_pane_id,
                 self.pane_zoomed,
-                context_menu,
                 context_menu_router,
-                context_menu_focus,
                 &theme,
             )
         };
@@ -5616,7 +5636,11 @@ impl Render for TerminalWorkspace {
         let mut root = div()
             .id("muxt-workspace")
             .text_size(px(theme.typography.text_sm))
-            .key_context("MuxtWorkspace")
+            .key_context(if availability.has_selection {
+                "MuxtWorkspace TerminalSelection"
+            } else {
+                "MuxtWorkspace"
+            })
             .on_action(cx.listener(|this, action: &InvokeCommand, window, cx| {
                 this.execute_command(&action.command, window, cx);
             }))
@@ -5633,6 +5657,7 @@ impl Render for TerminalWorkspace {
             }))
             .on_action(cx.listener(|this, action: &SettingsQueryChanged, _, cx| {
                 this.settings_query = action.query.chars().take(128).collect();
+                this.settings_view.reset_results();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, action: &WorkspaceNameChanged, _, cx| {
@@ -5702,11 +5727,18 @@ impl Render for TerminalWorkspace {
                                 .min_h_0()
                                 .child(workspace_body),
                         )
-                        .child(self.render_status(cx))
-                        .child(self.render_dialog(window, cx)),
+                        .child(self.render_status(cx)),
                 ),
             );
-        if let Some(menu) = terminal_context_menu {
+        root = root.child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(self.render_info_dialog(window, cx))
+                .child(self.render_prompt(window, cx))
+                .child(self.render_confirmation(cx)),
+        );
+        if let Some(menu) = workspace_context_menu {
             root = root.child(menu);
         }
         if palette_open {
@@ -5911,7 +5943,7 @@ impl TerminalWorkspace {
                 }
                 workspace.update(cx, |this, cx| this.close_toolbar_menu(window, cx));
             })
-            .child(menu)
+            .child(ScrollableMenu(menu))
             .into_any_element()
     }
 
@@ -6510,7 +6542,7 @@ impl TerminalWorkspace {
         }
         let title = self
             .active_named_workspace()
-            .map_or("muxt", |workspace| workspace.label.as_str());
+            .map_or("Muxt", |workspace| workspace.label.as_str());
         bar = bar.child(
             div()
                 .id("windows-caption-drag")
@@ -6671,8 +6703,8 @@ impl TerminalWorkspace {
         let controls = window.window_controls();
         let maximized = window.is_maximized();
         let title = self.active_named_workspace().map_or_else(
-            || "muxt".to_string(),
-            |workspace| format!("{} — muxt", workspace.label),
+            || "Muxt".to_string(),
+            |workspace| format!("{} — Muxt", workspace.label),
         );
         let title_region = if client_titlebar {
             div()
@@ -6805,9 +6837,32 @@ impl TerminalWorkspace {
         header.into_any_element()
     }
 
-    fn render_dialog(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(confirmation) = self.pending_confirmation.clone() {
-            let selection = match &confirmation {
+    fn cancel_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.pending_confirmation.take() {
+            Some(PendingConfirmation::DeleteLocal(_)) => {
+                self.focus_sftp_explorer(sftp_explorer::Side::Local, window, cx)
+            }
+            Some(PendingConfirmation::DeleteRemote(_)) => {
+                self.focus_sftp_explorer(sftp_explorer::Side::Remote, window, cx)
+            }
+            Some(PendingConfirmation::ImportSettings { .. })
+                if self.info_dialog == Some(InfoDialog::Settings) =>
+            {
+                self.settings_search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            }
+            Some(PendingConfirmation::DeleteProfile(_)) => self.focus_profile_dialog(window, cx),
+            _ => self.focus_active_terminal_next_frame(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn render_confirmation(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(confirmation) = &self.pending_confirmation {
+            let selection = match confirmation {
+                PendingConfirmation::ImportSettings { file, .. } => Some(file.clone()),
                 PendingConfirmation::Paste { pane_id, text } => {
                     let title = self
                         .panes
@@ -6850,7 +6905,7 @@ impl TerminalWorkspace {
                     "Close Window",
                 ),
                 PendingConfirmation::Command(WorkspaceCommand::Quit) => (
-                    "Quit muxt?",
+                    "Quit Muxt?",
                     "Running processes and transfers in all windows will stop. Workspace metadata will be saved.",
                     "Quit",
                 ),
@@ -6869,7 +6924,7 @@ impl TerminalWorkspace {
                     "The terminal still has a running process. Closing it will terminate the session.",
                     "Close Terminal",
                 ),
-                PendingConfirmation::ClosePanes(ref selections) => (
+                PendingConfirmation::ClosePanes(selections) => (
                     "Close running terminals?",
                     if selections.len() == 1 {
                         "One selected terminal still has a running process. Closing it will terminate the session."
@@ -6887,6 +6942,11 @@ impl TerminalWorkspace {
                     "Open external link?",
                     "This target was supplied by terminal output. Continue only if you trust its source.",
                     "Open Link",
+                ),
+                PendingConfirmation::ImportSettings { .. } => (
+                    "Replace current settings?",
+                    "This replaces your settings and profiles with the contents of the selected file. Missing settings use their defaults.",
+                    "Import Settings",
                 ),
                 PendingConfirmation::DeleteProfile(_) => (
                     "Delete remote profile?",
@@ -6978,6 +7038,23 @@ impl TerminalWorkspace {
                                 this.status = SharedString::from("Opened confirmed external link");
                                 this.focus_active_terminal_next_frame(window, cx);
                             }
+                            PendingConfirmation::ImportSettings { settings, .. } => {
+                                let result = settings_path().and_then(|path| {
+                                    this.install_imported_settings(*settings, &path, cx)
+                                });
+                                if let Err(error) = result {
+                                    this.settings_feedback(
+                                        format!("Settings import failed: {error}"),
+                                        cx,
+                                    );
+                                }
+                                if this.info_dialog == Some(InfoDialog::Settings) {
+                                    this.settings_search_input
+                                        .read(cx)
+                                        .focus_handle(cx)
+                                        .focus(window, cx);
+                                }
+                            }
                             PendingConfirmation::DeleteProfile(profile_id) => {
                                 this.delete_profile(&profile_id, cx);
                                 this.focus_profile_dialog(window, cx);
@@ -7023,24 +7100,14 @@ impl TerminalWorkspace {
                     }
                     cx.notify();
                 }))
-                .on_cancel(cx.listener(|this, _, window, cx| {
-                    match this.pending_confirmation.take() {
-                        Some(PendingConfirmation::DeleteLocal(_)) => {
-                            this.focus_sftp_explorer(sftp_explorer::Side::Local, window, cx)
-                        }
-                        Some(PendingConfirmation::DeleteRemote(_)) => {
-                            this.focus_sftp_explorer(sftp_explorer::Side::Remote, window, cx)
-                        }
-                        Some(PendingConfirmation::DeleteProfile(_)) => {
-                            this.focus_profile_dialog(window, cx)
-                        }
-                        _ => this.focus_active_terminal_next_frame(window, cx),
-                    }
-                    cx.notify();
-                }))
+                .on_cancel(cx.listener(|this, _, window, cx| this.cancel_confirmation(window, cx)))
                 .into_any_element();
         }
-        if let Some(prompt) = self.sftp_prompt.clone() {
+        gpui::Empty.into_any_element()
+    }
+
+    fn render_prompt(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(prompt) = &self.sftp_prompt {
             let create = matches!(
                 prompt,
                 SftpPrompt::CreateDirectory | SftpPrompt::LocalCreateDirectory(_)
@@ -7053,6 +7120,7 @@ impl TerminalWorkspace {
                     "Rename item"
                 })
                 .description("Enter a file or folder name without path separators.")
+                .autofocus_target(self.sftp_input.read(cx).focus_handle(cx))
                 .content(self.sftp_input.clone())
                 .primary_label(if create { "Create" } else { "Rename" })
                 .secondary_label("Cancel")
@@ -7060,9 +7128,8 @@ impl TerminalWorkspace {
                 .on_confirm(cx.listener(|this, _, window, cx| {
                     this.commit_sftp_prompt(window, cx);
                 }))
-                .on_cancel(cx.listener(|this, _, _, cx| {
-                    this.sftp_prompt = None;
-                    cx.notify();
+                .on_cancel(cx.listener(|this, _, window, cx| {
+                    this.take_sftp_prompt(window, cx);
                 }))
                 .into_any_element();
         }
@@ -7075,6 +7142,7 @@ impl TerminalWorkspace {
                     "Rename workspace"
                 })
                 .description("Names are stored in settings; terminal content and command input are never included in snapshots.")
+                .autofocus_target(self.workspace_name_input.read(cx).focus_handle(cx))
                 .content(self.workspace_name_input.clone())
                 .primary_label(if prompt == WorkspaceNamePrompt::Create { "Create" } else { "Rename" })
                 .secondary_label("Cancel")
@@ -7094,6 +7162,7 @@ impl TerminalWorkspace {
                 .open(true)
                 .title("Rename tab")
                 .description("Choose a concise name of up to 128 characters.")
+                .autofocus_target(self.rename_input.read(cx).focus_handle(cx))
                 .content(self.rename_input.clone())
                 .primary_label("Rename")
                 .secondary_label("Cancel")
@@ -7126,6 +7195,7 @@ impl TerminalWorkspace {
                     RemoteProtocol::Project => "Enter an existing project directory. It opens in a separately persisted window.",
                     RemoteProtocol::Ssh | RemoteProtocol::Sftp => "Enter user@host, host:port, or user@[IPv6]:port. OpenSSH retains authority over authentication and host trust.",
                 })
+                .autofocus_target(self.remote_input.read(cx).focus_handle(cx))
                 .content(self.remote_input.clone())
                 .primary_label(if protocol == RemoteProtocol::Project { "Open" } else { "Connect" })
                 .secondary_label("Cancel")
@@ -7140,11 +7210,15 @@ impl TerminalWorkspace {
                 }))
                 .into_any_element();
         }
+        gpui::Empty.into_any_element()
+    }
+
+    fn render_info_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(dialog) = self.info_dialog else {
             return div().into_any_element();
         };
         if dialog == InfoDialog::Settings && self.settings_error.is_none() {
-            return self.render_settings_dialog(cx);
+            return self.render_settings_dialog(window, cx);
         }
         if dialog == InfoDialog::LocalFiles {
             return self.render_local_files(cx);
@@ -7157,29 +7231,31 @@ impl TerminalWorkspace {
         let (id, title, description, content, primary) = match dialog {
             InfoDialog::About => (
                 "terminal-workspace-about",
-                "About muxt",
-                "A fast, native terminal workspace powered by GUIC and muxt-terminal.",
+                "About Muxt",
+                None,
                 format!(
-                    "muxt {}\n{} License",
+                    "Version {}\nRelease Date {}\nCopyright © Shintaro Ito",
                     env!("CARGO_PKG_VERSION"),
-                    env!("CARGO_PKG_LICENSE")
+                    option_env!("MUXT_RELEASE_DATE").unwrap_or("Unreleased")
                 ),
                 None,
             ),
             InfoDialog::Settings => (
                 "terminal-workspace-settings",
                 "Settings",
-                if self
-                    .settings_error
-                    .as_ref()
-                    .is_some_and(|error| error.starts_with("Unsaved settings:"))
-                {
-                    "Another editor changed the settings file. Reload discards this window's unsaved edits and keeps the file on disk."
-                } else if self.settings_error.is_some() {
-                    "The settings file is invalid. Review the error or replace it with safe defaults."
-                } else {
-                    "Settings are stored as validated JSON. Safe visual changes apply to the workspace immediately."
-                },
+                Some(
+                    if self
+                        .settings_error
+                        .as_ref()
+                        .is_some_and(|error| error.starts_with("Unsaved settings:"))
+                    {
+                        "Another editor changed the settings file. Reload discards this window's unsaved edits and keeps the file on disk."
+                    } else if self.settings_error.is_some() {
+                        "The settings file is invalid. Review the error or replace it with safe defaults."
+                    } else {
+                        "Settings are stored as validated JSON. Safe visual changes apply to the workspace immediately."
+                    },
+                ),
                 self.settings_error.as_ref().map_or_else(
                     || settings_location.clone(),
                     |error| format!("{error}\n\n{settings_location}"),
@@ -7201,14 +7277,16 @@ impl TerminalWorkspace {
             InfoDialog::Diagnostics => (
                 "terminal-workspace-diagnostics",
                 "Diagnostics",
-                "Copy this redacted summary when reporting an operational problem.",
+                Some("Copy this redacted summary when reporting an operational problem."),
                 self.diagnostics_report(),
                 Some("Copy Diagnostics"),
             ),
             InfoDialog::KeyboardShortcuts => (
                 "terminal-workspace-keyboard-shortcuts",
                 "Keyboard Shortcuts",
-                "Configured shortcuts are shown below. Unbound commands remain available from menus and the command palette.",
+                Some(
+                    "Configured shortcuts are shown below. Unbound commands remain available from menus and the command palette.",
+                ),
                 self.keyboard_shortcuts_report(),
                 Some("Copy Shortcuts"),
             ),
@@ -7216,7 +7294,7 @@ impl TerminalWorkspace {
             InfoDialog::SftpBrowser => (
                 "sftp-browser-unavailable",
                 "SFTP Browser",
-                "The SFTP browser state is unavailable.",
+                Some("The SFTP browser state is unavailable."),
                 String::new(),
                 None,
             ),
@@ -7224,7 +7302,6 @@ impl TerminalWorkspace {
         let mut dialog = Dialog::new(id)
             .open(true)
             .title(title)
-            .description(description)
             .content(
                 div()
                     .id("info-dialog-scroll")
@@ -7243,6 +7320,9 @@ impl TerminalWorkspace {
                 this.focus_active_terminal_next_frame(window, cx);
                 cx.notify();
             }));
+        if let Some(description) = description {
+            dialog = dialog.description(description);
+        }
         if let Some(primary) = primary {
             dialog =
                 dialog
@@ -7308,328 +7388,6 @@ impl TerminalWorkspace {
         dialog.into_any_element()
     }
 
-    fn render_settings_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
-        let operation_button = |label: &'static str, operation: &'static str, target: String| {
-            Button::new(label)
-                .id(format!("settings-{operation}-{target}-{label}"))
-                .accessible_label(match operation {
-                    "font.decrease" => "Decrease font size",
-                    "font.increase" => "Increase font size",
-                    "profile.move_up" => "Move profile up",
-                    "profile.move_down" => "Move profile down",
-                    _ => label,
-                })
-                .secondary()
-                .size(ComponentSize::Small)
-                .on_click(move |_, window, cx| {
-                    window.dispatch_action(
-                        Box::new(ApplySetting {
-                            operation: operation.into(),
-                            target: target.clone(),
-                        }),
-                        cx,
-                    );
-                })
-        };
-        let query = self.settings_query.trim().to_ascii_lowercase();
-        let matches = |keywords: &str| {
-            query.is_empty()
-                || keywords
-                    .to_ascii_lowercase()
-                    .split_whitespace()
-                    .any(|keyword| keyword.contains(&query) || query.contains(keyword))
-        };
-        let mut sections = div().flex().flex_col().gap_2();
-        if matches(
-            "general navigator close confirmation paste policy notifications copy select login shell startup",
-        ) {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("General"))
-                    .child(Label::new(format!(
-                        "Navigator: {} · Close confirmation: {} · Multiline paste confirmation: {} · Copy on select: {} · Login shell: {} · Notifications: {}",
-                        on_off(self.navigator_visible),
-                        on_off(self.settings.confirm_close_running),
-                        on_off(self.settings.confirm_multiline_paste),
-                        on_off(self.settings.copy_on_select),
-                        on_off(self.settings.login_shell),
-                        on_off(self.settings.terminal_notifications)
-                    )).muted(true))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(operation_button("Navigator", "navigator.toggle", String::new()))
-                            .child(operation_button("Close confirmation", "close_confirmation.toggle", String::new()))
-                            .child(operation_button("Paste confirmation", "paste_confirmation.toggle", String::new()))
-                            .child(operation_button("Copy on select", "copy_on_select.toggle", String::new()))
-                            .child(operation_button("Login shell", "login_shell.toggle", String::new()))
-                            .child(operation_button("Notifications", "notifications.toggle", String::new())),
-                    ),
-            );
-        }
-        if matches(
-            "appearance font family size weight line height ligature motion animation theme color glyph fallback",
-        ) {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("Appearance"))
-                    .child(
-                        Label::new(format!(
-                            "Theme: {:?} · Terminal font: {} · {} pt · weight {} · line {}% · ligatures {} · Reduced motion: {}",
-                            self.settings.theme,
-                            if self.settings.terminal_font_family.is_empty() { "platform monospace" } else { self.settings.terminal_font_family.as_str() },
-                            self.terminal_font_size,
-                            self.settings.terminal_font_weight,
-                            self.settings.terminal_line_height_percent,
-                            on_off(self.settings.terminal_ligatures),
-                            on_off(self.settings.reduced_motion)
-                        ))
-                        .muted(true),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(operation_button("−", "font.decrease", String::new()))
-                            .child(operation_button("+", "font.increase", String::new()))
-                            .child(operation_button("Reset", "font.reset", String::new()))
-                            .child(operation_button("Weight", "font.weight", String::new()))
-                            .child(operation_button("Line height", "font.line_height", String::new()))
-                            .child(operation_button("Ligatures", "font.ligatures", String::new()))
-                            .child(operation_button("Theme", "theme.cycle", String::new()))
-                            .child(operation_button(
-                                "Reduced motion",
-                                "motion.toggle",
-                                String::new(),
-                            )),
-                    ),
-            );
-        }
-        if matches("terminal bell scrollback ambiguous width cursor") {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("Terminal"))
-                    .child(
-                        Label::new(format!(
-                            "Bell: {:?} · Cursor: {:?} · Scrollback: {} lines · Ambiguous width: {}",
-                            self.settings.bell_behavior,
-                            self.settings.cursor,
-                            self.settings.scrollback_lines,
-                            self.settings.ambiguous_width
-                        ))
-                        .muted(true),
-                    )
-                    .child(operation_button(
-                        "Toggle visual bell",
-                        "bell.toggle",
-                        String::new(),
-                    ))
-                    .child(operation_button("Cursor", "cursor.cycle", String::new())),
-            );
-        }
-        if matches("profiles ssh host remote create duplicate reorder delete") {
-            let mut profiles = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(Label::new("Profiles"));
-            for profile in &self.ssh_profiles {
-                let profile_id = profile.id.clone();
-                profiles = profiles.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(div().flex_1().min_w_0().child(Label::new(format!(
-                            "{}{} · {}",
-                            profile.icon.as_deref().unwrap_or(""),
-                            profile.label,
-                            profile.destination()
-                        ))))
-                        .child(operation_button("Edit", "profile.edit", profile_id.clone()))
-                        .child(operation_button("↑", "profile.move_up", profile_id.clone()))
-                        .child(operation_button(
-                            "↓",
-                            "profile.move_down",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Duplicate",
-                            "profile.duplicate",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Style",
-                            "profile.cycle_style",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Notify",
-                            "profile.notifications",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Reconnect",
-                            "profile.reconnect",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Keepalive",
-                            "profile.keepalive",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button(
-                            "Startup",
-                            "profile.startup",
-                            profile_id.clone(),
-                        ))
-                        .child(operation_button("Delete", "profile.delete", profile_id)),
-                );
-            }
-            profiles = profiles.child(operation_button(
-                "Add profile",
-                "profile.add",
-                String::new(),
-            ));
-            sections = sections.child(profiles);
-        }
-        if matches("key bindings shortcuts keyboard import export") {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("Key Bindings"))
-                    .child(Label::new(format!(
-                        "{} configured command bindings. Import/export commands are available from the Application menu.",
-                        self.settings.keymap.values().filter(|value| !value.is_empty()).count()
-                    )).muted(true)),
-            );
-        }
-        if matches("advanced debug logging diagnostics") {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("Advanced"))
-                    .child(
-                        Label::new(format!(
-                            "Debug logging: {} · Crash reports: {} · Performance tracing: {} · Rotation: {} bytes × {} generations",
-                            on_off(self.settings.debug_logging),
-                            on_off(self.settings.crash_reports_enabled),
-                            on_off(self.settings.performance_tracing_enabled),
-                            self.settings.diagnostic_log_max_bytes,
-                            self.settings.diagnostic_log_files
-                        ))
-                        .muted(true),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(operation_button(
-                                "Debug logging",
-                                "debug_logging.toggle",
-                                String::new(),
-                            ))
-                            .child(operation_button(
-                                "Crash reports",
-                                "crash_reports.toggle",
-                                String::new(),
-                            ))
-                            .child(operation_button(
-                                "Performance tracing",
-                                "performance_tracing.toggle",
-                                String::new(),
-                            )),
-                    ),
-            );
-        }
-        if matches("ssh remote quick connect config authentication trust") {
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new("SSH"))
-                    .child(
-                        Label::new(
-                            "OpenSSH controls authentication and host-key trust. Quick Connect creates a validated reusable profile.",
-                        )
-                        .muted(true),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(operation_button(
-                                "Quick Connect",
-                                "profile.add",
-                                String::new(),
-                            ))
-                            .child(operation_button(
-                                "Open SSH config",
-                                "ssh.open_config",
-                                String::new(),
-                            )),
-                    ),
-            );
-        }
-        let content = div()
-            .w_full()
-            .min_w_0()
-            .max_h(px(520.0))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(self.settings_search_input.clone())
-            .child(
-                div()
-                    .id("settings-sections-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(sections),
-            );
-        Dialog::new("terminal-workspace-settings")
-            .open(true)
-            .title("Settings")
-            .description("Safe changes apply immediately. Session, scrollback, and keymap changes loaded from JSON apply to new sessions or after restart.")
-            .content(content)
-            .primary_label("Copy Path")
-            .secondary_label("Close")
-            .on_confirm(cx.listener(|this, _, window, cx| {
-                if let Ok(path) = settings_path() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
-                    this.status = SharedString::from("Copied settings path");
-                }
-                this.info_dialog = None;
-                this.focus_active_terminal_next_frame(window, cx);
-                cx.notify();
-            }))
-            .on_cancel(cx.listener(|this, _, window, cx| {
-                this.info_dialog = None;
-                this.focus_active_terminal_next_frame(window, cx);
-                cx.notify();
-            }))
-            .into_any_element()
-    }
-
     fn diagnostics_report(&self) -> String {
         let settings = settings_path()
             .map_or_else(|error| error.to_string(), |path| path.display().to_string());
@@ -7649,7 +7407,7 @@ impl TerminalWorkspace {
             },
         );
         let mut report = format!(
-            "muxt {}\nplatform: {} {}\nbackend: GPUI/GUIC\nactive shell/profile: {}\npanes: {}\nOpenSSH ssh: {}\nOpenSSH sftp: {}\nfont request: {} {}pt weight {} line-height {}% ligatures {}\nfont fallback policy: installed platform monospace fallback with per-glyph shaping fallback\nsettings: {}\nworkspace snapshot: {}\ndebug logging: {}\ndiagnostic log: {}",
+            "Muxt {}\nplatform: {} {}\nbackend: GPUI/GUIC\nactive shell/profile: {}\npanes: {}\nOpenSSH ssh: {}\nOpenSSH sftp: {}\nfont request: {} {}pt weight {} line-height {}% ligatures {}\nfont fallback policy: installed platform monospace fallback with per-glyph shaping fallback\nsettings: {}\nworkspace snapshot: {}\ndebug logging: {}\ndiagnostic log: {}",
             env!("CARGO_PKG_VERSION"),
             env::consts::OS,
             env::consts::ARCH,
@@ -7676,24 +7434,6 @@ impl TerminalWorkspace {
             report.push_str(&log_tail);
         }
         report
-    }
-
-    fn export_settings(&mut self, cx: &mut Context<Self>) {
-        match self.settings.export_json() {
-            Ok(settings) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(settings));
-                self.status = SharedString::from("Copied redacted settings export");
-            }
-            Err(error) => {
-                self.status = SharedString::from(format!("Settings export failed: {error}"));
-                self.log_diagnostic(
-                    DiagnosticLevel::Error,
-                    "settings",
-                    &format!("Settings export failed: {error}"),
-                );
-            }
-        }
-        cx.notify();
     }
 
     fn apply_setting(
@@ -7890,29 +7630,25 @@ impl TerminalWorkspace {
                 self.settings.terminal_font_size = 14;
             }
             "font.weight" => {
-                self.settings.terminal_font_weight = match self.settings.terminal_font_weight {
-                    100..=399 => 400,
-                    400..=599 => 600,
-                    _ => 300,
-                };
+                if let Ok(value @ (300 | 400 | 600 | 700)) = target.parse() {
+                    self.settings.terminal_font_weight = value;
+                }
             }
             "font.line_height" => {
-                self.settings.terminal_line_height_percent =
-                    match self.settings.terminal_line_height_percent {
-                        100..=124 => 125,
-                        125..=149 => 150,
-                        _ => 110,
-                    };
+                if let Ok(value @ (100 | 110 | 125 | 150)) = target.parse() {
+                    self.settings.terminal_line_height_percent = value;
+                }
             }
             "font.ligatures" => {
                 self.settings.terminal_ligatures = !self.settings.terminal_ligatures;
             }
-            "theme.cycle" => {
-                self.settings.theme = match self.settings.theme {
-                    ThemePreference::Dark => ThemePreference::Light,
-                    ThemePreference::Light => ThemePreference::HighContrastDark,
-                    ThemePreference::HighContrastDark => ThemePreference::HighContrastLight,
-                    ThemePreference::HighContrastLight => ThemePreference::Dark,
+            "theme.set" => {
+                self.settings.theme = match target {
+                    "dark" => ThemePreference::Dark,
+                    "light" => ThemePreference::Light,
+                    "contrast-dark" => ThemePreference::HighContrastDark,
+                    "contrast-light" => ThemePreference::HighContrastLight,
+                    _ => return,
                 };
                 cx.set_global(configured_theme(self.settings.theme));
             }
@@ -7923,12 +7659,25 @@ impl TerminalWorkspace {
                     BellBehavior::Visual => BellBehavior::None,
                 };
             }
-            "cursor.cycle" => {
-                self.settings.cursor = match self.settings.cursor {
-                    CursorPreference::Application => CursorPreference::Block,
-                    CursorPreference::Block => CursorPreference::Underline,
-                    CursorPreference::Underline => CursorPreference::Bar,
-                    CursorPreference::Bar => CursorPreference::Application,
+            "scrollback.set" => {
+                let Ok(value @ 0..=1_000_000) = target.parse() else {
+                    return;
+                };
+                self.settings.scrollback_lines = value;
+            }
+            "width.set" => {
+                let Ok(value @ (1 | 2)) = target.parse() else {
+                    return;
+                };
+                self.settings.ambiguous_width = value;
+            }
+            "cursor.set" => {
+                self.settings.cursor = match target {
+                    "application" => CursorPreference::Application,
+                    "block" => CursorPreference::Block,
+                    "underline" => CursorPreference::Underline,
+                    "bar" => CursorPreference::Bar,
+                    _ => return,
                 };
             }
             "close_confirmation.toggle" => {
@@ -7953,14 +7702,7 @@ impl TerminalWorkspace {
             "crash_reports.toggle" => {
                 self.settings.crash_reports_enabled = !self.settings.crash_reports_enabled;
                 let enabled = self.settings.crash_reports_enabled;
-                let result = if enabled {
-                    platform_state_directory().and_then(|directory| {
-                        install_crash_reporter(directory.join("crashes"), true)
-                    })
-                } else {
-                    install_crash_reporter(PathBuf::new(), false)
-                };
-                if let Err(error) = result {
+                if let Err(error) = configure_crash_reports(enabled) {
                     self.settings.crash_reports_enabled = false;
                     self.status = SharedString::from(format!(
                         "Crash reporting could not be enabled: {error}"
@@ -7976,12 +7718,10 @@ impl TerminalWorkspace {
                 self.reconfigure_diagnostic_logger();
             }
             "profile.add" => {
-                self.show_remote_profiles(false, window, cx);
                 self.edit_remote_profile(None, window, cx);
                 return;
             }
             "profile.edit" => {
-                self.show_remote_profiles(false, window, cx);
                 self.edit_remote_profile(Some(target), window, cx);
                 return;
             }
@@ -8285,53 +8025,6 @@ impl TerminalWorkspace {
             .ok();
     }
 
-    fn import_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.status = SharedString::from("Settings import failed: clipboard has no text");
-            cx.notify();
-            return;
-        };
-        match AppSettings::import_json(&source)
-            .and_then(|settings| settings_path().map(|path| (settings, path)))
-            .and_then(|(settings, path)| {
-                settings.adopt_source(&self.settings);
-                settings.write(&path)?;
-                Ok(settings)
-            }) {
-            Ok(settings) => {
-                let session_changes = settings.default_profile != self.settings.default_profile
-                    || settings.ssh_profiles != self.settings.ssh_profiles
-                    || settings.ambiguous_width != self.settings.ambiguous_width
-                    || settings.scrollback_lines != self.settings.scrollback_lines
-                    || settings.keymap != self.settings.keymap;
-                self.terminal_font_size = settings.terminal_font_size;
-                self.navigator_visible = settings.navigator_visible;
-                self.navigator_width = settings.navigator_width;
-                self.ssh_profiles = settings.merged_ssh_profiles();
-                self.settings = settings;
-                cx.set_global(configured_theme(self.settings.theme));
-                apply_workspace_key_bindings(&self.settings, cx);
-                self.refresh_application_menus(cx);
-                self.settings_error = None;
-                self.mark_structure_changed();
-                self.status = SharedString::from(if session_changes {
-                    "Imported settings; shortcuts applied and session changes apply to new terminals"
-                } else {
-                    "Imported settings and applied safe changes"
-                });
-            }
-            Err(error) => {
-                self.status = SharedString::from(format!("Settings import failed: {error}"));
-                self.log_diagnostic(
-                    DiagnosticLevel::Warning,
-                    "settings",
-                    &format!("Settings import failed: {error}"),
-                );
-            }
-        }
-        cx.notify();
-    }
-
     fn log_diagnostic(&mut self, level: DiagnosticLevel, category: &str, message: &str) {
         let Some(logger) = self.diagnostic_logger.as_mut() else {
             return;
@@ -8557,9 +8250,7 @@ fn render_compact_dock_node(
     blink_visible: bool,
     active_pane_id: &SharedString,
     pane_zoomed: bool,
-    context_menu: Option<WorkspaceContextMenuState>,
     context_menu_router: ContextMenuRouter,
-    context_menu_focus: FocusHandle,
     theme: &guic::tokens::Theme,
 ) -> AnyElement {
     render_compact_dock_node_at_path(
@@ -8574,9 +8265,7 @@ fn render_compact_dock_node(
         blink_visible,
         active_pane_id,
         pane_zoomed,
-        context_menu,
         context_menu_router,
-        context_menu_focus,
         theme,
         Vec::new(),
     )
@@ -8595,9 +8284,7 @@ fn render_compact_dock_node_at_path(
     blink_visible: bool,
     active_pane_id: &SharedString,
     pane_zoomed: bool,
-    context_menu: Option<WorkspaceContextMenuState>,
     context_menu_router: ContextMenuRouter,
-    context_menu_focus: FocusHandle,
     theme: &guic::tokens::Theme,
     path: Vec<bool>,
 ) -> AnyElement {
@@ -8613,9 +8300,7 @@ fn render_compact_dock_node_at_path(
             blink_visible,
             active_pane_id,
             pane_zoomed,
-            context_menu,
             context_menu_router,
-            context_menu_focus,
             theme,
         ),
         DockNode::Split {
@@ -8651,9 +8336,7 @@ fn render_compact_dock_node_at_path(
                 blink_visible,
                 active_pane_id,
                 pane_zoomed,
-                context_menu.clone(),
                 context_menu_router.clone(),
-                context_menu_focus.clone(),
                 theme,
                 first_path,
             );
@@ -8669,9 +8352,7 @@ fn render_compact_dock_node_at_path(
                 blink_visible,
                 active_pane_id,
                 pane_zoomed,
-                context_menu,
                 context_menu_router,
-                context_menu_focus,
                 theme,
                 second_path,
             );
@@ -8963,9 +8644,7 @@ fn render_compact_tab_stack(
     blink_visible: bool,
     active_pane_id: &SharedString,
     pane_zoomed: bool,
-    context_menu: Option<WorkspaceContextMenuState>,
     context_menu_router: ContextMenuRouter,
-    context_menu_focus: FocusHandle,
     theme: &guic::tokens::Theme,
 ) -> AnyElement {
     let active_index = tabs.active_tab_index();
@@ -9163,101 +8842,20 @@ fn render_compact_tab_stack(
                         }),
                 );
             }
-            let tab_position = index;
-            let close_others_disabled = tabs
-                .tabs()
-                .iter()
-                .all(|candidate| candidate.id() == tab.id() || candidate.is_pinned());
-            let close_right_disabled = tabs
-                .tabs()
-                .iter()
-                .skip(tab_position + 1)
-                .all(DockTab::is_pinned);
-            let tab_is_pinned = tab.is_pinned();
-            let menu_open = context_menu.as_ref().is_some_and(|state| {
-                matches!(
-                    &state.target,
-                    WorkspaceContextTarget::Tab(selection)
-                        if selection.stack_id() == tabs.id() && selection.tab_id() == tab.id()
-                )
-            });
-            let anchor = context_menu
-                .as_ref()
-                .filter(|_| menu_open)
-                .map_or_else(|| gpui::point(px(0.0), px(0.0)), |state| state.anchor);
-            let request_router = context_menu_router.clone();
-            let request_selection = DockTabSelection::new(tabs.id().clone(), tab.id().clone());
-            let activate_router = context_menu_router.clone();
-            let close_router = context_menu_router.clone();
-            let menu = ContextMenu::new(
-                format!("terminal-tab-context-{}-{}", tabs.id(), tab.id()),
-                chip,
+            let router = context_menu_router.clone();
+            let selection = DockTabSelection::new(tabs.id().clone(), tab.id().clone());
+            strip.child(
+                chip.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    router(
+                        &WorkspaceContextMenuEvent::Open {
+                            target: WorkspaceContextTarget::Tab(selection.clone()),
+                            anchor: event.position,
+                        },
+                        window,
+                        cx,
+                    );
+                }),
             )
-            .items(vec![
-                GuicMenuItem::new(WorkspaceCommand::DuplicateTab.id(), "Duplicate Tab"),
-                GuicMenuItem::new(WorkspaceCommand::RenameTab.id(), "Rename Tab…"),
-                GuicMenuItem::new(
-                    WorkspaceCommand::TogglePinTab.id(),
-                    if tab_is_pinned {
-                        "Unpin Tab"
-                    } else {
-                        "Pin Tab"
-                    },
-                ),
-                GuicMenuItem::separator(),
-                GuicMenuItem::new(WorkspaceCommand::SplitRight.id(), "Split Right"),
-                GuicMenuItem::new(WorkspaceCommand::SplitDown.id(), "Split Down"),
-                GuicMenuItem::new(WorkspaceCommand::MoveTabLeft.id(), "Move Left")
-                    .disabled(tab_position == 0),
-                GuicMenuItem::new(WorkspaceCommand::MoveTabRight.id(), "Move Right")
-                    .disabled(tab_position + 1 >= tabs.tabs().len()),
-                GuicMenuItem::new(
-                    WorkspaceCommand::MoveTabToPreviousPane.id(),
-                    "Move to Previous Pane",
-                ),
-                GuicMenuItem::new(
-                    WorkspaceCommand::MoveTabToNextPane.id(),
-                    "Move to Next Pane",
-                ),
-                GuicMenuItem::separator(),
-                GuicMenuItem::new(WorkspaceCommand::ClosePane.id(), "Close Tab")
-                    .disabled(tab_is_pinned || panes.len() <= 1)
-                    .danger(true),
-                GuicMenuItem::new(WorkspaceCommand::CloseOtherTabs.id(), "Close Other Tabs")
-                    .disabled(close_others_disabled),
-                GuicMenuItem::new(
-                    WorkspaceCommand::CloseTabsRight.id(),
-                    "Close Tabs to the Right",
-                )
-                .disabled(close_right_disabled),
-                GuicMenuItem::new(WorkspaceCommand::ReopenClosedTab.id(), "Reopen Closed Tab"),
-            ])
-            .open(menu_open)
-            .anchor(anchor)
-            .focusable(context_menu_focus.clone())
-            .on_request(move |position, window, cx| {
-                request_router(
-                    &WorkspaceContextMenuEvent::Open {
-                        target: WorkspaceContextTarget::Tab(request_selection.clone()),
-                        anchor: *position,
-                    },
-                    window,
-                    cx,
-                );
-            })
-            .on_activate(move |command_id, window, cx| {
-                activate_router(&WorkspaceContextMenuEvent::Close, window, cx);
-                window.dispatch_action(
-                    Box::new(InvokeCommand {
-                        command: command_id.to_string(),
-                    }),
-                    cx,
-                );
-            })
-            .on_close(move |window, cx| {
-                close_router(&WorkspaceContextMenuEvent::Close, window, cx);
-            });
-            strip.child(menu)
         },
     );
     let body = tabs.active().map_or_else(
@@ -9493,12 +9091,71 @@ fn render_terminal_body(
         .into_any_element()
 }
 
-fn render_terminal_context_menu(
-    state: &WorkspaceContextMenuState,
-    pane: &PaneRenderState,
-    router: ContextMenuRouter,
-    focus: FocusHandle,
-) -> AnyElement {
+fn tab_context_menu(tabs: &DockTabs, tab_id: &str, pane_count: usize) -> Option<GuicMenu> {
+    let tab_position = tabs
+        .tabs()
+        .iter()
+        .position(|tab| tab.id().as_ref() == tab_id)?;
+    let tab = &tabs.tabs()[tab_position];
+    let tab_is_pinned = tab.is_pinned();
+    let close_others_disabled = tabs
+        .tabs()
+        .iter()
+        .all(|candidate| candidate.id() == tab.id() || candidate.is_pinned());
+    let close_right_disabled = tabs
+        .tabs()
+        .iter()
+        .skip(tab_position + 1)
+        .all(DockTab::is_pinned);
+    Some(
+        GuicMenu::new(format!(
+            "terminal-tab-context-{}-{}-menu",
+            tabs.id(),
+            tab.id()
+        ))
+        .items(vec![
+            GuicMenuItem::new(WorkspaceCommand::DuplicateTab.id(), "Duplicate Tab"),
+            GuicMenuItem::new(WorkspaceCommand::RenameTab.id(), "Rename Tab…"),
+            GuicMenuItem::new(
+                WorkspaceCommand::TogglePinTab.id(),
+                if tab_is_pinned {
+                    "Unpin Tab"
+                } else {
+                    "Pin Tab"
+                },
+            ),
+            GuicMenuItem::separator(),
+            GuicMenuItem::new(WorkspaceCommand::SplitRight.id(), "Split Right"),
+            GuicMenuItem::new(WorkspaceCommand::SplitDown.id(), "Split Down"),
+            GuicMenuItem::new(WorkspaceCommand::MoveTabLeft.id(), "Move Left")
+                .disabled(tab_position == 0),
+            GuicMenuItem::new(WorkspaceCommand::MoveTabRight.id(), "Move Right")
+                .disabled(tab_position + 1 >= tabs.tabs().len()),
+            GuicMenuItem::new(
+                WorkspaceCommand::MoveTabToPreviousPane.id(),
+                "Move to Previous Pane",
+            ),
+            GuicMenuItem::new(
+                WorkspaceCommand::MoveTabToNextPane.id(),
+                "Move to Next Pane",
+            ),
+            GuicMenuItem::separator(),
+            GuicMenuItem::new(WorkspaceCommand::ClosePane.id(), "Close Tab")
+                .disabled(tab_is_pinned || pane_count <= 1)
+                .danger(true),
+            GuicMenuItem::new(WorkspaceCommand::CloseOtherTabs.id(), "Close Other Tabs")
+                .disabled(close_others_disabled),
+            GuicMenuItem::new(
+                WorkspaceCommand::CloseTabsRight.id(),
+                "Close Tabs to the Right",
+            )
+            .disabled(close_right_disabled),
+            GuicMenuItem::new(WorkspaceCommand::ReopenClosedTab.id(), "Reopen Closed Tab"),
+        ]),
+    )
+}
+
+fn terminal_context_menu(pane: &PaneRenderState) -> GuicMenu {
     let selected_text = pane.model.borrow().selected_text();
     let has_selection = selected_text.as_ref().is_some_and(|text| !text.is_empty());
     let has_selected_link = pane.hovered_link.is_some()
@@ -9507,39 +9164,71 @@ fn render_terminal_context_menu(
             .and_then(validated_http_url)
             .is_some();
     let pane_id = &pane.id;
+    GuicMenu::new(format!("terminal-context-{pane_id}-menu")).items(vec![
+        GuicMenuItem::new(WorkspaceCommand::Copy.id(), "Copy").disabled(!has_selection),
+        GuicMenuItem::new(WorkspaceCommand::Paste.id(), "Paste"),
+        GuicMenuItem::new(WorkspaceCommand::SelectAll.id(), "Select All"),
+        GuicMenuItem::new(WorkspaceCommand::ClearSelection.id(), "Clear Selection"),
+        GuicMenuItem::new(WorkspaceCommand::ClearTerminal.id(), "Clear Terminal"),
+        GuicMenuItem::new(WorkspaceCommand::SearchSelection.id(), "Find Selection")
+            .disabled(!has_selection),
+        GuicMenuItem::new(WorkspaceCommand::Search.id(), "Find…"),
+        GuicMenuItem::new(
+            WorkspaceCommand::ScrollToBottom.id(),
+            "Jump to Latest Output",
+        ),
+        GuicMenuItem::separator(),
+        GuicMenuItem::new(
+            WorkspaceCommand::OpenSelectedLink.id(),
+            "Open Selected Link",
+        )
+        .disabled(!has_selected_link),
+        GuicMenuItem::new(
+            WorkspaceCommand::CopySelectedLink.id(),
+            "Copy Selected Link",
+        )
+        .disabled(!has_selected_link),
+        GuicMenuItem::separator(),
+        GuicMenuItem::new(WorkspaceCommand::SplitRight.id(), "Split Right"),
+        GuicMenuItem::new(WorkspaceCommand::SplitDown.id(), "Split Down"),
+        GuicMenuItem::new(WorkspaceCommand::DuplicateTab.id(), "Duplicate Tab"),
+        GuicMenuItem::new(WorkspaceCommand::ClosePane.id(), "Close Tab").danger(true),
+    ])
+}
+
+#[derive(gpui::IntoElement)]
+struct ScrollableMenu(GuicMenu);
+
+impl gpui::RenderOnce for ScrollableMenu {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let inset = window.client_inset().unwrap_or_default() * 2.0 + px(16.0);
+        div()
+            .id("menu-scroll")
+            .debug_selector(|| "menu-scroll".into())
+            .max_h((viewport.height - inset).max(px(1.0)))
+            .max_w((viewport.width - inset).max(px(1.0)))
+            .overflow_y_scroll()
+            .occlude()
+            .child(self.0)
+    }
+}
+
+fn anchored_context_menu(anchor: Point<Pixels>, menu: GuicMenu) -> impl IntoElement {
+    gpui::anchored()
+        .position(anchor)
+        .child(ScrollableMenu(menu))
+}
+
+fn render_workspace_context_menu(
+    anchor: Point<Pixels>,
+    menu: GuicMenu,
+    router: ContextMenuRouter,
+    focus: FocusHandle,
+) -> AnyElement {
     let close_router = router.clone();
     let activate_router = router.clone();
-    let menu = GuicMenu::new(format!("terminal-context-{pane_id}-menu"))
-        .items(vec![
-            GuicMenuItem::new(WorkspaceCommand::Copy.id(), "Copy").disabled(!has_selection),
-            GuicMenuItem::new(WorkspaceCommand::Paste.id(), "Paste"),
-            GuicMenuItem::new(WorkspaceCommand::SelectAll.id(), "Select All"),
-            GuicMenuItem::new(WorkspaceCommand::ClearSelection.id(), "Clear Selection"),
-            GuicMenuItem::new(WorkspaceCommand::ClearTerminal.id(), "Clear Terminal"),
-            GuicMenuItem::new(WorkspaceCommand::SearchSelection.id(), "Find Selection")
-                .disabled(!has_selection),
-            GuicMenuItem::new(WorkspaceCommand::Search.id(), "Find…"),
-            GuicMenuItem::new(
-                WorkspaceCommand::ScrollToBottom.id(),
-                "Jump to Latest Output",
-            ),
-            GuicMenuItem::separator(),
-            GuicMenuItem::new(
-                WorkspaceCommand::OpenSelectedLink.id(),
-                "Open Selected Link",
-            )
-            .disabled(!has_selected_link),
-            GuicMenuItem::new(
-                WorkspaceCommand::CopySelectedLink.id(),
-                "Copy Selected Link",
-            )
-            .disabled(!has_selected_link),
-            GuicMenuItem::separator(),
-            GuicMenuItem::new(WorkspaceCommand::SplitRight.id(), "Split Right"),
-            GuicMenuItem::new(WorkspaceCommand::SplitDown.id(), "Split Down"),
-            GuicMenuItem::new(WorkspaceCommand::DuplicateTab.id(), "Duplicate Tab"),
-            GuicMenuItem::new(WorkspaceCommand::ClosePane.id(), "Close Tab").danger(true),
-        ])
+    let menu = menu
         .min_width(180.0)
         .focusable(focus)
         .on_activate(move |command_id, window, cx| {
@@ -9567,14 +9256,7 @@ fn render_terminal_context_menu(
                     cx.stop_propagation();
                 },
             ))
-            .child(
-                div()
-                    .absolute()
-                    .left(state.anchor.x)
-                    .top(state.anchor.y)
-                    .occlude()
-                    .child(menu),
-            ),
+            .child(anchored_context_menu(anchor, menu)),
         guic::core::OverlayPriority::MODAL,
     )
 }
@@ -10584,7 +10266,7 @@ fn main() -> std::process::ExitCode {
         #[cfg(target_os = "macos")]
         cx.on_action(handle_windowless_command);
         if let Err(error) = open_application_window(cx) {
-            eprintln!("muxt could not open its terminal workspace window: {error:#}");
+            eprintln!("Muxt could not open its terminal workspace window: {error:#}");
             startup_failure.store(true, Ordering::Release);
             cx.quit();
         }
@@ -10605,7 +10287,7 @@ fn reopen_application(cx: &mut App) {
         open_application_window(cx).map(|_| ())
     };
     if let Err(error) = result {
-        eprintln!("muxt could not reopen its terminal workspace window: {error:#}");
+        eprintln!("Muxt could not reopen its terminal workspace window: {error:#}");
     } else {
         cx.activate(true);
     }
@@ -10637,8 +10319,7 @@ fn open_application_window(cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Ro
         };
     cx.set_theme(configured_theme(settings.theme));
     if settings.crash_reports_enabled {
-        let crash_reporter = platform_state_directory()
-            .and_then(|directory| install_crash_reporter(directory.join("crashes"), true));
+        let crash_reporter = configure_crash_reports(true);
         if let Err(error) = crash_reporter {
             let warning = format!("Crash reporting is unavailable: {error}");
             settings_warning = Some(
@@ -10688,7 +10369,7 @@ fn open_workspace_window(
             WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(760.)), cx))
         })),
         titlebar: Some(gpui::TitlebarOptions {
-            title: Some("muxt".into()),
+            title: Some("Muxt".into()),
             appears_transparent: cfg!(target_os = "windows"),
             ..Default::default()
         }),
@@ -10719,18 +10400,40 @@ fn apply_workspace_key_bindings(settings: &AppSettings, cx: &mut App) {
     cx.bind_keys(configured_key_bindings(settings));
 }
 
+fn configure_crash_reports(enabled: bool) -> anyhow::Result<()> {
+    if enabled {
+        install_crash_reporter(platform_state_directory()?.join("crashes"), true)
+    } else {
+        install_crash_reporter(PathBuf::new(), false)
+    }
+}
+
 fn configured_key_bindings(settings: &AppSettings) -> Vec<KeyBinding> {
     settings
-        .keymap
+        .effective_keymap()
         .iter()
         .filter(|(_, binding)| !binding.trim().is_empty())
         .map(|(command, binding)| {
+            let mut context = "MuxtWorkspace";
+            if command == WorkspaceCommand::Copy.id()
+                && let Ok(key) = gpui::Keystroke::parse(binding.trim())
+                && key.key == "c"
+            {
+                if key.modifiers == gpui::Modifiers::control() {
+                    // Leave Ctrl+C to the PTY when the terminal has nothing to copy.
+                    context =
+                        "MuxtWorkspace && !MuxtFilePane && (!GuicTerminal || TerminalSelection)";
+                } else if key.modifiers == gpui::Modifiers::secondary_key() {
+                    // The file pane handles its own native file-copy shortcut.
+                    context = "MuxtWorkspace && !MuxtFilePane";
+                }
+            }
             KeyBinding::new(
                 binding,
                 InvokeCommand {
                     command: command.clone(),
                 },
-                Some("MuxtWorkspace"),
+                Some(context),
             )
         })
         .collect()
@@ -10840,7 +10543,7 @@ fn application_menus(
         .collect::<Vec<_>>();
 
     vec![
-        AppMenu::new("muxt").items(application_items),
+        AppMenu::new("Muxt").items(application_items),
         AppMenu::new("File").items([
             action(WorkspaceCommand::NewTerminal),
             AppMenuItem::submenu(
@@ -12132,12 +11835,14 @@ mod tests {
             this.ssh_profiles = ["first", "second"]
                 .into_iter()
                 .map(|id| {
-                    serde_json::from_value(
-                        serde_json::json!({"id": id, "label": "Test profile", "host": "localhost"}),
-                    )
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "label": "Production application server",
+                        "user": "operator", "host": "application-server-01.internal.example.com"
+                    }))
                     .expect("profile")
                 })
                 .collect();
+            this.settings.ssh_profiles = this.ssh_profiles.clone();
         });
         cx.update(|window, _| window.enable_a11y_for_testing());
         for dialog in [
@@ -12157,13 +11862,60 @@ mod tests {
         }
         workspace.update(cx, |this, cx| {
             this.info_dialog = Some(InfoDialog::Settings);
+            this.settings_query = "profiles".into();
             cx.notify();
         });
-        for (width, height) in [(480.0, 360.0), (800.0, 600.0), (1440.0, 900.0)] {
+        cx.simulate_resize(size(px(1100.), px(800.)));
+        let options = cx
+            .debug_bounds("guic-button-profile-options-first")
+            .expect("profile options");
+        cx.simulate_click(options.center(), Modifiers::none());
+        let mut previous_width = px(0.);
+        for (width, height) in [
+            (360.0, 640.0),
+            (480.0, 360.0),
+            (800.0, 600.0),
+            (1440.0, 900.0),
+        ] {
             cx.simulate_resize(size(px(width), px(height)));
-            let card = cx.debug_bounds("guic-dialog-card").expect("settings card");
+            let card = cx.debug_bounds("settings-card").expect("settings card");
+            assert!(card.size.width > previous_width);
+            previous_width = card.size.width;
+            assert_eq!(
+                cx.debug_bounds("settings-nav-General").is_some(),
+                width >= 800.
+            );
+            let footer = cx
+                .debug_bounds("guic-button-settings-export")
+                .expect("export button");
+            assert!(footer.right() <= card.right() && footer.bottom() <= card.bottom());
             assert!(card.left() >= px(0.0) && card.right() <= px(width));
             assert!(card.top() >= px(0.0) && card.bottom() <= px(height));
+            let summary = cx
+                .debug_bounds("settings-profile-summary-first")
+                .expect("profile summary");
+            let edit = cx
+                .debug_bounds("guic-button-settings-profile.edit-first-Edit")
+                .expect("edit button");
+            let delete = cx
+                .debug_bounds("guic-button-settings-profile.delete-first-Delete")
+                .expect("delete button");
+            let next = cx
+                .debug_bounds("settings-profile-summary-second")
+                .expect("second profile");
+            assert!(
+                summary.size.width
+                    >= cx
+                        .debug_bounds("settings-results")
+                        .expect("settings results")
+                        .size
+                        .width
+                        * 0.8,
+                "summary must use the dialog width"
+            );
+            assert!(summary.bottom() <= edit.top());
+            assert!(delete.top() >= edit.top());
+            assert!(delete.right() <= card.right() && delete.bottom() <= next.top());
         }
         workspace.update(cx, |this, _| this.terminate_all_sessions());
     }
@@ -12478,6 +12230,95 @@ mod tests {
             assert!(this.search_error.is_none());
             assert!(this.search_deadline.is_none());
             this.terminate_all_sessions();
+        });
+    }
+
+    #[gpui::test]
+    fn default_clipboard_shortcuts_route_to_the_focused_terminal(cx: &mut TestAppContext) {
+        use muxt_terminal::TerminalPosition;
+
+        cx.update(guic::init);
+        let root = tempfile::tempdir().expect("workspace");
+        let settings = AppSettings {
+            default_profile: "missing-clipboard-test-shell".into(),
+            ..AppSettings::default()
+        };
+        cx.update(|cx| apply_workspace_key_bindings(&settings, cx));
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            TerminalWorkspace::new(settings, None, root.path().join("workspace.json"), cx)
+        });
+        cx.update(|window, cx| {
+            workspace
+                .read(cx)
+                .active_pane()
+                .expect("pane")
+                .focus
+                .clone()
+                .focus(window, cx);
+        });
+        let (copy, paste) = if cfg!(target_os = "macos") {
+            ("cmd-c", "cmd-v")
+        } else if cfg!(target_os = "linux") {
+            ("ctrl-shift-c", "ctrl-shift-v")
+        } else {
+            ("ctrl-c", "ctrl-v")
+        };
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let pane = workspace.read(cx).active_pane().expect("pane");
+            let copy_action = InvokeCommand {
+                command: WorkspaceCommand::Copy.id().into(),
+            };
+            assert!(
+                window
+                    .bindings_for_action_in(&copy_action, &pane.focus)
+                    .iter()
+                    .all(|binding| {
+                        binding.keystrokes()[0].modifiers() != &Modifiers::control()
+                    }),
+                "Ctrl+C must reach the terminal when nothing is selected"
+            );
+        });
+        workspace.update(cx, |workspace, cx| {
+            let pane = workspace.active_pane().expect("pane");
+            let mut model = pane.model.borrow_mut();
+            model.write("\x1b[2J\x1b[Hone\r\ntwo");
+            model.set_selection(TerminalSelection::new(
+                TerminalPosition { row: 0, column: 0 },
+                TerminalPosition { row: 1, column: 2 },
+            ));
+            cx.notify();
+        });
+        #[cfg(target_os = "linux")]
+        {
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("previous\nclipboard".into()));
+            });
+            cx.simulate_keystrokes("ctrl-c ctrl-v");
+            workspace.update(cx, |workspace, cx| {
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("previous\nclipboard")
+                );
+                assert!(workspace.pending_confirmation.is_none());
+            });
+        }
+        cx.simulate_keystrokes(copy);
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("one\ntwo")
+            );
+        });
+        cx.simulate_keystrokes(paste);
+        workspace.update(cx, |workspace, _| {
+            assert!(matches!(&workspace.pending_confirmation,
+                Some(PendingConfirmation::Paste { pane_id, text })
+                    if pane_id == &workspace.active_pane_id && text == "one\ntwo"));
         });
     }
 
@@ -13452,6 +13293,70 @@ mod tests {
                     .as_deref(),
                 Some("beta")
             );
+        });
+    }
+
+    #[gpui::test]
+    fn context_menus_fit_at_window_edges_and_scroll_in_short_windows(cx: &mut TestAppContext) {
+        cx.update(guic::init);
+        let directory = tempfile::tempdir().expect("fixture");
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            TerminalWorkspace::new(
+                AppSettings {
+                    default_profile: "missing-test-shell".into(),
+                    ..Default::default()
+                },
+                None,
+                directory.path().join("workspace.json"),
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(900.0), px(740.0)));
+        let terminal = cx
+            .debug_bounds("terminal-pane-terminal-1")
+            .expect("terminal");
+        let anchor = terminal.bottom_right() - gpui::point(px(2.0), px(2.0));
+        cx.simulate_mouse_down(anchor, MouseButton::Right, Modifiers::none());
+        let menu = cx.debug_bounds("menu-scroll").expect("terminal menu");
+        assert!(menu.right() <= anchor.x && menu.bottom() <= anchor.y);
+        assert!(menu.left() >= px(0.0) && menu.top() >= px(0.0));
+        cx.simulate_resize(size(px(480.0), px(280.0)));
+        let menu = cx
+            .debug_bounds("menu-scroll")
+            .expect("resized terminal menu");
+        assert!(menu.left() >= px(0.0) && menu.top() >= px(0.0));
+        assert!(menu.right() <= px(480.0) && menu.bottom() <= px(280.0));
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: menu.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-1000.0))),
+            ..Default::default()
+        });
+        let last = cx
+            .debug_bounds("guic-menu-terminal-context-terminal-1-menu-item-15")
+            .expect("last row");
+        assert!(menu.contains(&last.center()));
+        let split = cx
+            .debug_bounds("guic-menu-terminal-context-terminal-1-menu-item-13")
+            .expect("split down");
+        cx.simulate_click(split.center(), Modifiers::none());
+        workspace.update(cx, |this, _| assert_eq!(this.panes.len(), 2));
+        let stack = workspace.update(cx, |this, _| this.active_stack_id.clone());
+        let close = cx
+            .debug_bounds(&format!("compact-tab-close-{stack}-terminal-2"))
+            .expect("lower tab");
+        cx.simulate_mouse_down(close.center(), MouseButton::Right, Modifiers::none());
+        let menu = cx.debug_bounds("menu-scroll").expect("tab menu");
+        assert!(menu.left() >= px(0.0) && menu.top() >= px(0.0));
+        assert!(menu.right() <= px(480.0) && menu.bottom() <= px(280.0));
+        let rename = cx
+            .debug_bounds(&format!(
+                "guic-menu-terminal-tab-context-{stack}-terminal-2-menu-item-1"
+            ))
+            .expect("rename");
+        cx.simulate_click(rename.center(), Modifiers::none());
+        workspace.update(cx, |this, _| {
+            assert!(this.rename_open);
+            this.terminate_all_sessions();
         });
     }
 

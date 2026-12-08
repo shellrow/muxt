@@ -5,11 +5,10 @@
 
 A native terminal workspace with tabs, split panes, SSH, and SFTP. Keep local
 shells, remote sessions, and file operations in one desktop application.
-Built with Rust.
 
-![muxt with three terminal panes showing tests, Vim, and a running Rust CLI](assets/screenshots/terminal-workspace.png)
+![Muxt with three terminal panes showing tests, Vim, and a running Rust CLI](assets/screenshots/terminal-workspace.png)
 
-muxt is under active development. It targets macOS, Linux, and Windows.
+Muxt is under active development. It targets macOS, Linux, and Windows.
 
 ## Features
 
@@ -31,14 +30,14 @@ muxt is under active development. It targets macOS, Linux, and Windows.
 
 Browse files, preview their contents, and open a terminal in the selected folder.
 
-![muxt local file explorer showing a sample project and a text preview](assets/screenshots/local-file-explorer.png)
+![Muxt local file explorer showing a sample project and a text preview](assets/screenshots/local-file-explorer.png)
 
 See the [local file explorer guide](docs/local-file-explorer.md) for file
 operations, shortcuts, conflict handling, and undo limits.
 
 ## Installation
 
-Build muxt from source using the steps below. The workspace crates are not
+Build Muxt from source using the steps below. The workspace crates are not
 published for installation with `cargo install muxt`.
 
 ### Prerequisites
@@ -53,7 +52,7 @@ All platforms use Rust 1.95.0, pinned in `rust-toolchain.toml`.
 With rustup installed, Cargo selects this toolchain automatically. SSH and SFTP
 require the OpenSSH client tools on `PATH`; local terminals work without them.
 
-On Ubuntu 24.04, install the build and runtime dependencies:
+On Ubuntu, install the build and runtime dependencies.
 
 ```sh
 sudo apt-get update
@@ -82,7 +81,7 @@ cargo run -p muxt --locked
 
 ## Getting started
 
-muxt opens a local shell on launch. Use **+** to add a terminal with a shell
+Muxt opens a local shell on launch. Use **+** to add a terminal with a shell
 profile, **Split** to arrange panes, or the command palette to find an action.
 
 | Action | macOS | Windows / Linux |
@@ -93,7 +92,7 @@ profile, **Split** to arrange panes, or the command palette to find an action.
 | Previous / next pane | Command+Shift+Left / Right | Ctrl+Shift+Left / Right |
 | Search terminal history | Command+Shift+F | Ctrl+Shift+F |
 | Local file explorer | Command+Shift+E | Ctrl+Shift+E |
-| Copy / paste | Command+C / V | Ctrl+Shift+C / V |
+| Copy / paste | Command+C / V | Ctrl+C / V (Windows), Ctrl+Shift+C / V (Linux) |
 | Save workspace | Command+Shift+S | Ctrl+Shift+S |
 
 These are the defaults for a new configuration. Search the command palette for
@@ -121,7 +120,7 @@ Settings include terminal appearance, key bindings, shell arguments and
 environment, SSH profiles, tasks, and workspace templates.
 
 To try a separate configuration, launch a new process with `MUXT_STATE_DIR` set
-to an absolute directory. This separates muxt state; shell home directories and
+to an absolute directory. This separates Muxt state; shell home directories and
 OpenSSH configuration remain unchanged.
 
 - [User guide](docs/user-guide.md): configuration examples, workspaces, clipboard,

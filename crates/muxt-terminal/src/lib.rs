@@ -1,4 +1,4 @@
-//! Terminal emulation, GPUI rendering, and PTY/ConPTY transport for muxt.
+//! Terminal emulation, GPUI rendering, and PTY/ConPTY transport for Muxt.
 //!
 //! Feed raw process output to [`TerminalModel::write_bytes`] and send
 //! [`TerminalModel::take_response_bytes`] back through [`TerminalTransport`].
@@ -5020,10 +5020,14 @@ impl RenderOnce for Terminal {
                 .cursor_text()
                 .on_click(move |_, window, cx| window.focus(&handle, cx))
                 .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if terminal_options.clipboard_shortcuts
-                        && event.keystroke.modifiers.secondary()
-                        && event.keystroke.key == "c"
-                    {
+                    let modifiers = event.keystroke.modifiers;
+                    let clipboard_shortcut = terminal_options.clipboard_shortcuts
+                        && if cfg!(target_os = "linux") {
+                            modifiers == gpui::Modifiers::control_shift()
+                        } else {
+                            modifiers.secondary()
+                        };
+                    if clipboard_shortcut && event.keystroke.key == "c" {
                         let copied = if terminal_model.borrow().viewport_offset() > 0
                             && terminal_options.visible_scrollback == 0
                         {
@@ -5038,13 +5042,10 @@ impl RenderOnce for Terminal {
                         };
                         if copied {
                             cx.stop_propagation();
+                            return;
                         }
-                        return;
                     }
-                    if terminal_options.clipboard_shortcuts
-                        && event.keystroke.modifiers.secondary()
-                        && event.keystroke.key == "v"
-                    {
+                    if clipboard_shortcut && event.keystroke.key == "v" {
                         let bytes = { terminal_model.borrow().clipboard_paste_bytes(cx) };
                         if let Some(bytes) = bytes {
                             on_input(&bytes, window, cx);
@@ -7161,6 +7162,35 @@ mod tests {
         assert_eq!(model.lines().len(), 4);
         assert!(model.lines().iter().all(|line| line.cells().len() == 10));
         model.write("x");
+    }
+
+    #[gpui::test]
+    fn ctrl_c_without_a_selection_sends_interrupt_input(cx: &mut TestAppContext) {
+        cx.update(guic_tokens::init);
+        let (view, cx) = cx.add_window_view(|_, cx| TerminalInputHarness::new(cx));
+        cx.simulate_keystrokes("ctrl-c");
+        view.update(cx, |view, _| {
+            assert_eq!(*view.received.lock().expect("input capture"), [0x03]);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn linux_terminal_reserves_plain_ctrl_v_for_the_foreground_application(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            guic_tokens::init(cx);
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted".into()));
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| TerminalInputHarness::new(cx));
+        cx.simulate_keystrokes("ctrl-v ctrl-shift-v");
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.received.lock().expect("input capture").as_slice(),
+                b"\x16pasted"
+            );
+        });
     }
 
     #[gpui::test]

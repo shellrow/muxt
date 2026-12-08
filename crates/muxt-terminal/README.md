@@ -1,6 +1,6 @@
 # muxt-terminal
 
-Terminal emulation, GPUI rendering, and PTY/ConPTY transport for muxt. This crate
+Terminal emulation, GPUI rendering, and PTY/ConPTY transport for Muxt. This crate
 is a workspace dependency and is not published separately.
 
 `TerminalModel` parses terminal output and stores the grid and scrollback.
@@ -22,7 +22,7 @@ cargo doc -p muxt-terminal --no-deps --locked --open
 
 On Windows, ConPTY children inherit the host process's Ctrl+C handling flag.
 Hosts that inherit disabled Ctrl+C handling must call
-`SetConsoleCtrlHandler(NULL, FALSE)` before spawning shells. muxt does this at
+`SetConsoleCtrlHandler(NULL, FALSE)` before spawning shells. Muxt does this at
 startup; the library does not change this process-wide setting.
 
 ## License

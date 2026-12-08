@@ -155,11 +155,12 @@ fn cell(text: impl Into<SharedString>, width: f32) -> gpui::Div {
 
 impl TerminalWorkspace {
     pub(super) fn focus_sftp_explorer(
-        &self,
+        &mut self,
         side: Side,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sftp_ui.active = side;
         self.sftp_ui.pane(side).focus.focus(window, cx);
     }
 
@@ -231,6 +232,7 @@ impl TerminalWorkspace {
         self.sftp_download_destinations.clear();
         self.sftp_browser_generation = self.sftp_browser_generation.wrapping_add(1);
         self.sftp_browser = None;
+        self.sftp_prompt = None;
         self.info_dialog = None;
         self.sftp_ui.menu = None;
         self.focus_active_terminal_next_frame(window, cx);
@@ -1189,15 +1191,7 @@ impl TerminalWorkspace {
                         }),
                     ),
             )
-            .child(
-                gpui::anchored().position(anchor).snap_to_window().child(
-                    div()
-                        .occlude()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .child(menu),
-                ),
-            )
+            .child(anchored_context_menu(anchor, menu))
             .into_any_element()
     }
 
@@ -1770,6 +1764,72 @@ mod tests {
     }
 
     #[gpui::test]
+    fn folder_prompt_stays_above_both_explorer_panes(cx: &mut TestAppContext) {
+        cx.update(guic::init);
+        let root = tempfile::tempdir().expect("fixture");
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            TerminalWorkspace::new(
+                AppSettings {
+                    default_profile: "missing-test-shell".into(),
+                    ..Default::default()
+                },
+                None,
+                root.path().join("workspace.json"),
+                cx,
+            )
+        });
+        workspace.update(cx, |this, cx| {
+            let mut browser =
+                SftpBrowserState::new("test".into(), "Test".into(), root.path().into())
+                    .expect("browser");
+            browser.home_resolved = true;
+            this.sftp_browser = Some(browser);
+            this.info_dialog = Some(InfoDialog::SftpBrowser);
+            cx.notify();
+        });
+        for side in [Side::Remote, Side::Local] {
+            let button = cx
+                .debug_bounds(&format!("guic-button-{}-mkdir", side.key()))
+                .expect("folder button");
+            cx.simulate_click(button.center(), Modifiers::none());
+            let browser = cx
+                .debug_bounds("sftp-browser-card")
+                .expect("explorer behind prompt");
+            let prompt = cx.debug_bounds("guic-dialog-card").expect("name prompt");
+            assert!(browser.contains(&prompt.center()));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.simulate_input("new-folder");
+            workspace.update(cx, |this, _| assert_eq!(this.sftp_value, "new-folder"));
+            if side == Side::Remote {
+                let close = cx
+                    .debug_bounds("guic-button-sftp-close")
+                    .expect("explorer close button");
+                cx.simulate_click(close.center(), Modifiers::none());
+                assert!(cx.debug_bounds("guic-button-Create").is_some());
+                cx.simulate_keystrokes("escape");
+            } else {
+                let create = cx.debug_bounds("guic-button-Create").expect("create");
+                cx.simulate_click(create.center(), Modifiers::none());
+                cx.run_until_parked();
+                assert!(root.path().join("new-folder").is_dir());
+            }
+            assert!(cx.debug_bounds("guic-dialog-card").is_none());
+            assert!(cx.debug_bounds("sftp-browser-card").is_some());
+            cx.update(|window, cx| {
+                assert!(
+                    workspace
+                        .read(cx)
+                        .sftp_ui
+                        .pane(side)
+                        .focus
+                        .is_focused(window)
+                )
+            });
+        }
+        workspace.update(cx, |this, _| this.terminate_all_sessions());
+    }
+
+    #[gpui::test]
     fn delete_selection_requires_confirmation_and_cancel_preserves_files(cx: &mut TestAppContext) {
         cx.update(guic::init);
         let root = tempfile::tempdir().expect("fixture");
@@ -1805,6 +1865,7 @@ mod tests {
             assert!(root.path().join("folder/nested").exists());
             assert!(root.path().join("file.txt").exists());
         });
+        assert!(cx.debug_bounds("sftp-browser-card").is_some());
         // Cancel through the actual dialog's secondary button.
         let cancel = cx
             .debug_bounds("guic-button-Cancel")

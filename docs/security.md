@@ -2,7 +2,7 @@
 
 ## Terminal output
 
-muxt treats terminal escape sequences as untrusted input:
+Muxt treats terminal escape sequences as untrusted input:
 
 - OSC 7 updates working-directory metadata only for valid UTF-8 `file://` paths
   with an empty or `localhost` authority. It does not open or execute the path.
@@ -16,7 +16,7 @@ muxt treats terminal escape sequences as untrusted input:
 ## SSH authentication
 
 OpenSSH handles authentication, private keys, agents, configuration, and host-key
-verification. muxt does not automatically trust new or changed host keys.
+verification. Muxt does not automatically trust new or changed host keys.
 
 The native file browser uses SFTP v3 over the OpenSSH subsystem. It requires a
 trusted host and noninteractive credentials. Interactive SSH and SFTP sessions

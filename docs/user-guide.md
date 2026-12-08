@@ -4,9 +4,22 @@ For installation and default shortcuts, see the [README](../README.md).
 
 ## Settings
 
-Open Settings from the command palette or edit `settings.json` in the
-[state directory](../README.md#configuration). muxt creates this file on first
-launch. Unknown fields and invalid values are rejected.
+Open **Settings** from the application menu or command palette. Choose a
+category in the sidebar, or use the category menu in a narrow window. The
+search field filters across categories, including SSH profile destinations
+and keyboard shortcuts. To change a shortcut, select its binding, enter the
+new key or chord, and choose **Save**. Leave the field empty to unbind it.
+
+**Open JSON** opens `settings.json` in your system editor. Muxt creates this
+file in the [state directory](../README.md#configuration) on first launch.
+Unknown fields and invalid values are rejected.
+
+Use **Export…** to choose where to save a settings JSON file. Exports omit
+SSH identity-file paths, the startup directory, shell arguments and environment,
+task profiles, and workspace templates. **Import…** opens a file picker. After
+validation, Muxt asks you to confirm replacing your current settings and
+profiles. Fields missing from the file take their default values. Shell and
+scrollback changes apply when you open a new terminal.
 
 The following example adds an SSH profile and a workspace template. Replace the
 host and absolute paths with your own values.
@@ -56,7 +69,7 @@ To use separate settings and workspaces, launch a new process with
 rejected. This also relocates diagnostics; it does not change shell home
 folders or OpenSSH configuration.
 
-If another process changes settings while you edit them, muxt reports a save
+If another process changes settings while you edit them, Muxt reports a save
 conflict. Keep your unsaved edits or discard them and reload the file.
 
 ## Workspaces
@@ -81,7 +94,7 @@ default shell.
 
 Quit saves every open workspace and stays open if a save fails. Forced
 termination may lose unsaved changes. On macOS, closing the last window keeps
-muxt running; its Dock icon or File > New Window reopens the last closed
+Muxt running; its Dock icon or File > New Window reopens the last closed
 workspace. On Windows and Linux, closing the last window exits the application.
 
 ## Remote sessions
@@ -91,14 +104,22 @@ from `~/.ssh/config` use their aliases, so OpenSSH applies its configuration,
 including `Include`, `ProxyJump`, `Match`, agents, and host-key checks. An omitted
 Quick Connect port uses the OpenSSH configuration; `host:port` overrides it.
 
+In **Settings → SSH Profiles**, open **Options** and use the ↑ or ↓ button
+to move a saved profile by one position. **Open SSH** and **Open SFTP** use the
+same order. Hosts discovered from OpenSSH configuration follow the saved profiles.
+
 Profiles in settings can specify reconnection policy, keepalive intervals,
 startup connections, a remote working directory, and local or remote port
 forwarding. OpenSSH handles authentication and forwarding.
 
 ## Clipboard and terminal history
 
-Copy and Paste use Command+C/V on macOS and Ctrl+Shift+C/V on Windows/Linux
-unless customized. Multiline paste confirmation shows the destination and an
+Copy and Paste default to Command+C/V on macOS, Ctrl+C/V on Windows, and
+Ctrl+Shift+C/V on Linux. On Windows, Ctrl+C reaches the foreground process
+when no terminal text is selected. On Linux, both Ctrl+C and Ctrl+V reach the
+foreground process even when text is selected.
+Existing bindings in `settings.json` take precedence over these defaults.
+Multiline paste confirmation shows the destination and an
 escaped preview. Approved text goes to the original pane even if focus changes.
 Pastes larger than 1 MiB are rejected.
 
@@ -147,7 +168,7 @@ for resume behavior and remote temporary files.
 
 ## Limits
 
-muxt permits four windows and sixteen terminal panes per window. Each terminal
+Muxt permits four windows and sixteen terminal panes per window. Each terminal
 has at most 512 columns, 256 rows, and 32,768 cells. Scrollback is limited by both
 the configured line count and a 16 MiB history allocation budget per pane.
 These are not limits on total application memory.
@@ -169,11 +190,11 @@ Use `diagnostic_log_max_bytes` and `diagnostic_log_files` to adjust these limits
 Set `debug_logging` to `true` for debug events.
 
 Crash reports and performance tracing are off by default. With
-`crash_reports_enabled`, muxt retains up to five local reports containing its
+`crash_reports_enabled`, Muxt retains up to five local reports containing its
 version, platform, architecture, source filename/line, and timestamp. Reports
 exclude panic payloads, terminal contents, and environment variables.
 `performance_tracing_enabled` enables debug logging and records slow workspace
-refresh durations. muxt does not upload logs or reports.
+refresh durations. Muxt does not upload logs or reports.
 
 For local browsing and file operations, see the
 [local file explorer guide](local-file-explorer.md).
