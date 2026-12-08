@@ -1344,7 +1344,7 @@ impl TerminalWorkspace {
     fn persist_workspace(&mut self, cx: &mut Context<Self>) -> bool {
         if self.workspace_lock.is_none() {
             self.status =
-                SharedString::from("Workspace save failed: another muxt process owns the snapshot");
+                SharedString::from("Workspace save failed: another Muxt process owns the snapshot");
             cx.notify();
             return false;
         }
@@ -2989,7 +2989,7 @@ impl TerminalWorkspace {
                 cx,
             ))),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("muxt".into()),
+                title: Some("Muxt".into()),
                 appears_transparent: cfg!(target_os = "windows"),
                 ..Default::default()
             }),
@@ -3076,7 +3076,7 @@ impl TerminalWorkspace {
                 .filter(|name| !name.is_empty())
                 .map_or_else(|| "Project".to_string(), str::to_string)
         });
-        let window_title = format!("{title} — muxt");
+        let window_title = format!("{title} — Muxt");
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -6542,7 +6542,7 @@ impl TerminalWorkspace {
         }
         let title = self
             .active_named_workspace()
-            .map_or("muxt", |workspace| workspace.label.as_str());
+            .map_or("Muxt", |workspace| workspace.label.as_str());
         bar = bar.child(
             div()
                 .id("windows-caption-drag")
@@ -6703,8 +6703,8 @@ impl TerminalWorkspace {
         let controls = window.window_controls();
         let maximized = window.is_maximized();
         let title = self.active_named_workspace().map_or_else(
-            || "muxt".to_string(),
-            |workspace| format!("{} — muxt", workspace.label),
+            || "Muxt".to_string(),
+            |workspace| format!("{} — Muxt", workspace.label),
         );
         let title_region = if client_titlebar {
             div()
@@ -6905,7 +6905,7 @@ impl TerminalWorkspace {
                     "Close Window",
                 ),
                 PendingConfirmation::Command(WorkspaceCommand::Quit) => (
-                    "Quit muxt?",
+                    "Quit Muxt?",
                     "Running processes and transfers in all windows will stop. Workspace metadata will be saved.",
                     "Quit",
                 ),
@@ -7231,29 +7231,31 @@ impl TerminalWorkspace {
         let (id, title, description, content, primary) = match dialog {
             InfoDialog::About => (
                 "terminal-workspace-about",
-                "About muxt",
-                "A fast, native terminal workspace powered by GUIC and muxt-terminal.",
+                "About Muxt",
+                None,
                 format!(
-                    "muxt {}\n{} License",
+                    "Version {}\nRelease Date {}\nCopyright © Shintaro Ito",
                     env!("CARGO_PKG_VERSION"),
-                    env!("CARGO_PKG_LICENSE")
+                    option_env!("MUXT_RELEASE_DATE").unwrap_or("Unreleased")
                 ),
                 None,
             ),
             InfoDialog::Settings => (
                 "terminal-workspace-settings",
                 "Settings",
-                if self
-                    .settings_error
-                    .as_ref()
-                    .is_some_and(|error| error.starts_with("Unsaved settings:"))
-                {
-                    "Another editor changed the settings file. Reload discards this window's unsaved edits and keeps the file on disk."
-                } else if self.settings_error.is_some() {
-                    "The settings file is invalid. Review the error or replace it with safe defaults."
-                } else {
-                    "Settings are stored as validated JSON. Safe visual changes apply to the workspace immediately."
-                },
+                Some(
+                    if self
+                        .settings_error
+                        .as_ref()
+                        .is_some_and(|error| error.starts_with("Unsaved settings:"))
+                    {
+                        "Another editor changed the settings file. Reload discards this window's unsaved edits and keeps the file on disk."
+                    } else if self.settings_error.is_some() {
+                        "The settings file is invalid. Review the error or replace it with safe defaults."
+                    } else {
+                        "Settings are stored as validated JSON. Safe visual changes apply to the workspace immediately."
+                    },
+                ),
                 self.settings_error.as_ref().map_or_else(
                     || settings_location.clone(),
                     |error| format!("{error}\n\n{settings_location}"),
@@ -7275,14 +7277,16 @@ impl TerminalWorkspace {
             InfoDialog::Diagnostics => (
                 "terminal-workspace-diagnostics",
                 "Diagnostics",
-                "Copy this redacted summary when reporting an operational problem.",
+                Some("Copy this redacted summary when reporting an operational problem."),
                 self.diagnostics_report(),
                 Some("Copy Diagnostics"),
             ),
             InfoDialog::KeyboardShortcuts => (
                 "terminal-workspace-keyboard-shortcuts",
                 "Keyboard Shortcuts",
-                "Configured shortcuts are shown below. Unbound commands remain available from menus and the command palette.",
+                Some(
+                    "Configured shortcuts are shown below. Unbound commands remain available from menus and the command palette.",
+                ),
                 self.keyboard_shortcuts_report(),
                 Some("Copy Shortcuts"),
             ),
@@ -7290,7 +7294,7 @@ impl TerminalWorkspace {
             InfoDialog::SftpBrowser => (
                 "sftp-browser-unavailable",
                 "SFTP Browser",
-                "The SFTP browser state is unavailable.",
+                Some("The SFTP browser state is unavailable."),
                 String::new(),
                 None,
             ),
@@ -7298,7 +7302,6 @@ impl TerminalWorkspace {
         let mut dialog = Dialog::new(id)
             .open(true)
             .title(title)
-            .description(description)
             .content(
                 div()
                     .id("info-dialog-scroll")
@@ -7317,6 +7320,9 @@ impl TerminalWorkspace {
                 this.focus_active_terminal_next_frame(window, cx);
                 cx.notify();
             }));
+        if let Some(description) = description {
+            dialog = dialog.description(description);
+        }
         if let Some(primary) = primary {
             dialog =
                 dialog
@@ -7401,7 +7407,7 @@ impl TerminalWorkspace {
             },
         );
         let mut report = format!(
-            "muxt {}\nplatform: {} {}\nbackend: GPUI/GUIC\nactive shell/profile: {}\npanes: {}\nOpenSSH ssh: {}\nOpenSSH sftp: {}\nfont request: {} {}pt weight {} line-height {}% ligatures {}\nfont fallback policy: installed platform monospace fallback with per-glyph shaping fallback\nsettings: {}\nworkspace snapshot: {}\ndebug logging: {}\ndiagnostic log: {}",
+            "Muxt {}\nplatform: {} {}\nbackend: GPUI/GUIC\nactive shell/profile: {}\npanes: {}\nOpenSSH ssh: {}\nOpenSSH sftp: {}\nfont request: {} {}pt weight {} line-height {}% ligatures {}\nfont fallback policy: installed platform monospace fallback with per-glyph shaping fallback\nsettings: {}\nworkspace snapshot: {}\ndebug logging: {}\ndiagnostic log: {}",
             env!("CARGO_PKG_VERSION"),
             env::consts::OS,
             env::consts::ARCH,
@@ -10260,7 +10266,7 @@ fn main() -> std::process::ExitCode {
         #[cfg(target_os = "macos")]
         cx.on_action(handle_windowless_command);
         if let Err(error) = open_application_window(cx) {
-            eprintln!("muxt could not open its terminal workspace window: {error:#}");
+            eprintln!("Muxt could not open its terminal workspace window: {error:#}");
             startup_failure.store(true, Ordering::Release);
             cx.quit();
         }
@@ -10281,7 +10287,7 @@ fn reopen_application(cx: &mut App) {
         open_application_window(cx).map(|_| ())
     };
     if let Err(error) = result {
-        eprintln!("muxt could not reopen its terminal workspace window: {error:#}");
+        eprintln!("Muxt could not reopen its terminal workspace window: {error:#}");
     } else {
         cx.activate(true);
     }
@@ -10363,7 +10369,7 @@ fn open_workspace_window(
             WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(760.)), cx))
         })),
         titlebar: Some(gpui::TitlebarOptions {
-            title: Some("muxt".into()),
+            title: Some("Muxt".into()),
             appears_transparent: cfg!(target_os = "windows"),
             ..Default::default()
         }),
@@ -10537,7 +10543,7 @@ fn application_menus(
         .collect::<Vec<_>>();
 
     vec![
-        AppMenu::new("muxt").items(application_items),
+        AppMenu::new("Muxt").items(application_items),
         AppMenu::new("File").items([
             action(WorkspaceCommand::NewTerminal),
             AppMenuItem::submenu(

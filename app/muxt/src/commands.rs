@@ -250,7 +250,7 @@ impl WorkspaceCommand {
             Self::ShowPalette => meta(
                 "workspace.show_palette",
                 "Command Palette",
-                "Search and run any muxt command",
+                "Search and run any Muxt command",
                 "View",
                 &["commands", "launcher"],
                 Safe,
@@ -849,10 +849,10 @@ impl WorkspaceCommand {
             ),
             Self::ShowAbout => meta(
                 "app.about",
-                "About muxt",
-                "Show muxt version and product information",
+                "About Muxt",
+                "Show Muxt version and product information",
                 "Application",
-                &["version", "license"],
+                &["version", "release date", "copyright"],
                 Safe,
             ),
             Self::ShowKeyboardShortcuts => meta(
@@ -866,7 +866,7 @@ impl WorkspaceCommand {
             Self::OpenDocumentation => meta(
                 "help.documentation",
                 "Documentation",
-                "Open the muxt documentation",
+                "Open the Muxt documentation",
                 "Help",
                 &["guide", "readme", "support"],
                 Safe,
@@ -874,14 +874,14 @@ impl WorkspaceCommand {
             Self::ReportIssue => meta(
                 "help.report_issue",
                 "Report Issue",
-                "Open the muxt issue tracker",
+                "Open the Muxt issue tracker",
                 "Help",
                 &["bug", "feedback", "support"],
                 Safe,
             ),
             Self::HideApplication => meta(
                 "app.hide",
-                "Hide muxt",
+                "Hide Muxt",
                 "Hide the application",
                 "Application",
                 &["window"],
@@ -921,8 +921,8 @@ impl WorkspaceCommand {
             ),
             Self::Quit => meta(
                 "app.quit",
-                "Quit muxt",
-                "Save the workspace and quit muxt",
+                "Quit Muxt",
+                "Save the workspace and quit Muxt",
                 "Application",
                 &["exit", "close"],
                 Caution,

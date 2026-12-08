@@ -1,4 +1,4 @@
-//! Terminal emulation, GPUI rendering, and PTY/ConPTY transport for muxt.
+//! Terminal emulation, GPUI rendering, and PTY/ConPTY transport for Muxt.
 //!
 //! Feed raw process output to [`TerminalModel::write_bytes`] and send
 //! [`TerminalModel::take_response_bytes`] back through [`TerminalTransport`].

@@ -1,7 +1,7 @@
 [package]
 name = "muxt-terminal"
 version.workspace = true
-description = "Terminal emulation, native rendering, and PTY transport for muxt."
+description = "Terminal emulation, native rendering, and PTY transport for Muxt."
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
