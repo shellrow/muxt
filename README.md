@@ -52,7 +52,7 @@ All platforms use Rust 1.95.0, pinned in `rust-toolchain.toml`.
 With rustup installed, Cargo selects this toolchain automatically. SSH and SFTP
 require the OpenSSH client tools on `PATH`; local terminals work without them.
 
-On Ubuntu 24.04, install the build and runtime dependencies:
+On Ubuntu, install the build and runtime dependencies.
 
 ```sh
 sudo apt-get update
