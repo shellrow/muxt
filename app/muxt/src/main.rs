@@ -5830,6 +5830,58 @@ fn toolbar_popover(
     container
 }
 
+#[cfg(windows)]
+fn windows_caption_drag(title: Option<String>) -> impl IntoElement {
+    div()
+        .id("windows-caption-drag")
+        .debug_selector(|| "windows-caption-drag".into())
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .window_control_area(gpui::WindowControlArea::Drag)
+        .when_some(title, |drag, title| {
+            drag.child(
+                canvas(
+                    move |bounds, window, cx| {
+                        // Keep equal space on both sides of the window center, even
+                        // when the menus are wider than the caption buttons.
+                        let center = window.viewport_size().width / 2.0;
+                        let half = (center - bounds.left()).min(bounds.right() - center) - px(8.0);
+                        if half < px(24.0) {
+                            return None;
+                        }
+                        let mut label = div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .child(
+                                div()
+                                    .debug_selector(|| "windows-caption-title".into())
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .into_any_element();
+                        label.prepaint_as_root(
+                            gpui::point(center - half, bounds.top()),
+                            size(half * 2.0, bounds.size.height).into(),
+                            window,
+                            cx,
+                        );
+                        Some(label)
+                    },
+                    |_, label, window, cx| {
+                        if let Some(mut label) = label {
+                            label.paint(window, cx);
+                        }
+                    },
+                )
+                .size_full(),
+            )
+        })
+}
+
 impl TerminalWorkspace {
     fn render_toolbar_menu(
         &self,
@@ -6548,24 +6600,10 @@ impl TerminalWorkspace {
             let content = open.then(|| self.render_toolbar_menu(bounds.clone(), cx));
             bar = bar.child(toolbar_popover(label, content, bounds, false));
         }
-        let title = self
-            .active_named_workspace()
-            .map_or("Muxt", |workspace| workspace.label.as_str());
-        bar = bar.child(
-            div()
-                .id("windows-caption-drag")
-                .debug_selector(|| "windows-caption-drag".into())
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .px_3()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .window_control_area(gpui::WindowControlArea::Drag)
-                .child(div().truncate().child(title.to_string())),
-        );
+        bar = bar.child(windows_caption_drag(
+            self.active_named_workspace()
+                .map(|workspace| workspace.label.clone()),
+        ));
         if !window.is_fullscreen() {
             for (id, label, glyph, area) in [
                 (
@@ -12753,6 +12791,43 @@ mod tests {
 
     #[cfg(windows)]
     #[gpui::test]
+    fn windows_workspace_title_centers_between_window_edges_or_hides(cx: &mut TestAppContext) {
+        struct Caption(String);
+        impl Render for Caption {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .w_full()
+                    .h(px(32.0))
+                    .child(div().flex_shrink_0().w(px(400.0)))
+                    .child(windows_caption_drag(Some(self.0.clone())))
+                    .child(div().flex_shrink_0().w(px(138.0)))
+            }
+        }
+        let (caption, cx) = cx.add_window_view(|_, _| Caption(String::new()));
+        for (width, name) in [
+            (1280.0, "Development".into()),
+            (1024.0, "Long workspace name ".repeat(6)),
+        ] {
+            caption.update(cx, |caption, cx| {
+                caption.0 = name;
+                cx.notify();
+            });
+            cx.simulate_resize(size(px(width), px(720.0)));
+            let title = cx
+                .debug_bounds("windows-caption-title")
+                .expect("workspace title");
+            assert!((title.center().x - px(width / 2.0)).abs() <= px(1.0));
+            assert!(title.left() >= px(408.0));
+            assert!(title.right() <= px(width - 146.0));
+        }
+        cx.simulate_resize(size(px(800.0), px(720.0)));
+        assert!(cx.debug_bounds("windows-caption-title").is_none());
+        assert!(cx.debug_bounds("windows-caption-drag").is_some());
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
     fn windows_caption_spans_the_window_and_close_requests_confirmation(cx: &mut TestAppContext) {
         cx.update(guic::init);
         let directory = tempfile::tempdir().expect("caption test directory");
@@ -12772,6 +12847,8 @@ mod tests {
             assert_eq!(bar.top(), px(0.0));
             assert_eq!(bar.size.width, px(width));
             assert_eq!(bar.size.height, px(32.0));
+            assert!(cx.debug_bounds("windows-caption-title").is_none());
+            assert!(cx.debug_bounds("guic-button-application-menu-0").is_some());
             let drag = cx
                 .debug_bounds("windows-caption-drag")
                 .expect("native drag region");
