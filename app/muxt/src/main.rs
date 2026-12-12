@@ -646,7 +646,7 @@ impl TerminalWorkspace {
         }
         let pane = Self::create_pane(
             first_id.clone(),
-            "Default",
+            terminal_title(&default_profile, None, &shell_profiles),
             default_profile.clone(),
             configured_startup_directory(&settings),
             PaneServices {
@@ -1284,6 +1284,9 @@ impl TerminalWorkspace {
                 }
                 restored.status.dirty = pane.dirty;
                 restored.custom_title = pane.custom_title;
+                if !restored.custom_title {
+                    restored.title = reported_terminal_title(&restored.title, &self.shell_profiles);
+                }
                 restored.status.busy = !restore_stopped && pane.busy && restored.status.is_running();
                 restored.model.borrow_mut().write(&format!(
                     "restored workspace metadata; previous process state: {}\r\n",
@@ -1445,7 +1448,7 @@ impl TerminalWorkspace {
         let first_stack = SharedString::from("main");
         let pane = Self::create_pane(
             first_id.clone(),
-            "Default",
+            terminal_title(&self.settings.default_profile, None, &self.shell_profiles),
             self.settings.default_profile.clone(),
             configured_startup_directory(&self.settings),
             PaneServices {
@@ -1544,7 +1547,7 @@ impl TerminalWorkspace {
         }
         let id = SharedString::from(format!("terminal-{}", self.next_pane));
         self.next_pane += 1;
-        let title = terminal_title(shell, self.next_pane - 1);
+        let title = terminal_title(shell, Some(self.next_pane - 1), &self.shell_profiles);
         let pane = Self::create_pane(
             id.clone(),
             title.clone(),
@@ -1594,7 +1597,7 @@ impl TerminalWorkspace {
         self.next_pane += 1;
         let stack_id = SharedString::from(format!("split-{}", self.next_stack));
         self.next_stack += 1;
-        let title = terminal_title(&shell, self.next_pane - 1);
+        let title = terminal_title(&shell, Some(self.next_pane - 1), &self.shell_profiles);
         let pane = Self::create_pane(
             pane_id.clone(),
             title.clone(),
@@ -2245,7 +2248,7 @@ impl TerminalWorkspace {
         };
         let id = SharedString::from(format!("terminal-{}", self.next_pane));
         self.next_pane += 1;
-        let pane = Self::create_pane(
+        let mut pane = Self::create_pane(
             id.clone(),
             closed.title,
             closed.shell.clone(),
@@ -2263,6 +2266,7 @@ impl TerminalWorkspace {
             },
             cx,
         );
+        pane.custom_title = closed.custom_title;
         self.layout.insert_tab(
             &self.active_stack_id,
             DockTab::new(id.clone(), pane.title.clone(), pane.shell.clone()),
@@ -3133,7 +3137,7 @@ impl TerminalWorkspace {
         for (offset, profile) in profiles.iter().enumerate() {
             let index = offset + 1;
             let id = SharedString::from(format!("terminal-{index}"));
-            let title = terminal_title(profile, index);
+            let title = terminal_title(profile, Some(index), &self.shell_profiles);
             let pane = Self::create_pane(
                 id.clone(),
                 title.clone(),
@@ -5144,7 +5148,11 @@ impl TerminalWorkspace {
                     if !pane.custom_title {
                         let model = pane.model.borrow();
                         let title = if !model.title().is_empty() {
-                            Some(model.title().clone())
+                            Some(reported_terminal_title(model.title(), &self.shell_profiles))
+                        } else if let Some(label) =
+                            windows_shell_label(&pane.shell, &self.shell_profiles)
+                        {
+                            Some(label)
                         } else {
                             model.current_directory().and_then(|directory| {
                                 Path::new(directory.as_ref())
@@ -9643,12 +9651,46 @@ fn bounded_discovery_output(command: &mut std::process::Command) -> Option<Vec<u
     }
 }
 
-fn terminal_title(shell: &str, index: usize) -> String {
-    if shell == "default" {
-        format!("Terminal {index}")
-    } else {
-        format!("{shell} {index}")
+fn windows_shell_label(shell: &str, profiles: &[TerminalShellProfile]) -> Option<SharedString> {
+    if !cfg!(windows) {
+        return None;
     }
+    let command = Path::new(shell).file_name()?;
+    profiles
+        .iter()
+        .find(|profile| {
+            (shell == "default" && profile.is_default())
+                || profile.id().eq_ignore_ascii_case(shell)
+                || profile.command().as_os_str().eq_ignore_ascii_case(command)
+        })
+        .map(|profile| profile.label().clone())
+}
+
+fn terminal_title(
+    shell: &str,
+    index: Option<usize>,
+    profiles: &[TerminalShellProfile],
+) -> SharedString {
+    if let Some(label) = windows_shell_label(shell, profiles) {
+        return label;
+    }
+    match index {
+        None => "Default".into(),
+        Some(index) if shell == "default" => format!("Terminal {index}").into(),
+        Some(index) => format!("{shell} {index}").into(),
+    }
+}
+
+fn reported_terminal_title(
+    title: &SharedString,
+    profiles: &[TerminalShellProfile],
+) -> SharedString {
+    // ConPTY can report the executable path as the initial OSC title.
+    let value = title.trim_matches('"');
+    if cfg!(windows) && Path::new(value).is_absolute() {
+        return windows_shell_label(value, profiles).unwrap_or_else(|| title.clone());
+    }
+    title.clone()
 }
 
 fn classify_remote_output(output: &str) -> Option<(PaneLifecycle, String)> {
@@ -10708,6 +10750,87 @@ mod tests {
                 AppMenuItem::Separator | AppMenuItem::SystemMenu(_) => {}
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_terminal_titles_use_shell_labels_and_preserve_explicit_osc_titles() {
+        let profiles = discover_shell_profiles();
+        let default = profiles
+            .iter()
+            .find(|profile| profile.is_default())
+            .expect("default shell");
+        assert_eq!(&terminal_title("default", None, &profiles), default.label());
+        let mut model = TerminalModel::new(80, 24);
+        for (id, path, label) in [
+            (
+                "pwsh",
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                "PowerShell",
+            ),
+            (
+                "powershell",
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                "Windows PowerShell",
+            ),
+            ("cmd", r"C:\WINDOWS\system32\CMD.EXE", "Command Prompt"),
+        ] {
+            assert_eq!(terminal_title(id, Some(2), &profiles).as_ref(), label);
+            assert_eq!(terminal_title(path, Some(3), &profiles).as_ref(), label);
+            model.write(&format!("\x1b]0;{path}\x07"));
+            assert_eq!(
+                reported_terminal_title(model.title(), &profiles).as_ref(),
+                label
+            );
+        }
+        for title in [
+            "pwsh.exe",
+            "PowerShell 7 - muxt",
+            r"Build - C:\src\muxt",
+            "Editor",
+        ] {
+            model.write(&format!("\x1b]2;{title}\x07"));
+            assert_eq!(
+                reported_terminal_title(model.title(), &profiles).as_ref(),
+                title
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn restored_windows_tabs_only_shorten_automatic_titles(cx: &mut TestAppContext) {
+        cx.update(guic::init);
+        let directory = tempfile::tempdir().expect("workspace fixture");
+        let settings = AppSettings {
+            default_profile: "muxt-missing-test-shell".into(),
+            ..AppSettings::default()
+        };
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            TerminalWorkspace::new(settings, None, directory.path().join("workspace.json"), cx)
+        });
+        workspace.update(cx, |workspace, cx| {
+            let path = r"C:\Program Files\PowerShell\7\pwsh.exe";
+            let mut snapshot = workspace.snapshot();
+            snapshot.panes[0].title = path.into();
+            workspace
+                .restore_snapshot(snapshot.clone(), cx)
+                .expect("restore automatic title");
+            assert_eq!(workspace.panes[0].title.as_ref(), "PowerShell");
+
+            snapshot.panes[0].custom_title = true;
+            workspace
+                .restore_snapshot(snapshot, cx)
+                .expect("restore renamed tab");
+            assert_eq!(workspace.panes[0].title.as_ref(), path);
+            workspace
+                .closed_tabs
+                .push_front(pane_snapshot(&workspace.panes[0]));
+            workspace.reopen_closed_tab(cx);
+            let reopened = workspace.active_pane().expect("reopened tab");
+            assert!(reopened.custom_title);
+            assert_eq!(reopened.title.as_ref(), path);
+        });
     }
 
     fn sample_snapshot() -> TerminalWorkspaceSnapshot {
