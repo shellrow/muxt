@@ -332,9 +332,7 @@ impl Operation {
                 directory,
             } => {
                 let path = local_child(parent, name)?;
-                let staging = tempfile::Builder::new()
-                    .prefix(".muxt-create-")
-                    .tempdir_in(parent)?;
+                let staging = crate::storage::staging_directory(parent, ".muxt-create-")?;
                 let staged = staging.path().join("item");
                 if *directory {
                     fs::create_dir(&staged)?;
@@ -489,9 +487,7 @@ fn stage_copy(
     let destination = target
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Destination has no parent"))?;
-    let staging = tempfile::Builder::new()
-        .prefix(".muxt-copy-")
-        .tempdir_in(destination)?;
+    let staging = crate::storage::staging_directory(destination, ".muxt-copy-")?;
     let staged = staging.path().join("item");
     let mut count = 0;
     copy_tree(source, &staged, 0, &mut count, progress)?;
