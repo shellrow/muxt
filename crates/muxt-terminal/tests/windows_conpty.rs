@@ -9,6 +9,9 @@ use muxt_terminal::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+// A cold PowerShell start can exceed the I/O timeout on a loaded runner.
+// Keep the stricter deadline for interrupt, exit and backpressure checks.
+const SHELL_START_TIMEOUT: Duration = Duration::from_secs(45);
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn pump_output(session: &mut LocalPtySession, model: &mut TerminalModel, output: &mut Vec<u8>) {
@@ -27,13 +30,17 @@ fn pump_output(session: &mut LocalPtySession, model: &mut TerminalModel, output:
 }
 
 fn prepare_shell(session: &mut LocalPtySession, model: &mut TerminalModel) {
-    let deadline = Instant::now() + TEST_TIMEOUT;
+    // A title OSC can arrive long before PowerShell accepts input. Keep
+    // answering terminal queries until the default cmd or PowerShell prompt.
+    let deadline = Instant::now() + SHELL_START_TIMEOUT;
     let mut output = Vec::new();
     while Instant::now() < deadline {
         pump_output(session, model, &mut output);
-        if !output.is_empty() {
-            thread::sleep(Duration::from_millis(100));
-            pump_output(session, model, &mut output);
+        if model
+            .lines()
+            .iter()
+            .any(|line| line.text().trim_end().ends_with('>'))
+        {
             return;
         }
         thread::sleep(POLL_INTERVAL);
@@ -49,7 +56,16 @@ fn wait_for_output(
     model: &mut TerminalModel,
     needle: &str,
 ) -> String {
-    let deadline = Instant::now() + TEST_TIMEOUT;
+    wait_for_output_before(session, model, needle, TEST_TIMEOUT)
+}
+
+fn wait_for_output_before(
+    session: &mut LocalPtySession,
+    model: &mut TerminalModel,
+    needle: &str,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
     while Instant::now() < deadline {
         pump_output(session, model, &mut output);
@@ -156,7 +172,7 @@ fn windows_conpty_cmd_supports_io_cwd_resize_restart_and_shutdown() {
             b"powershell.exe -NoLogo -NoProfile -Command \"Write-Output ([Console]::WindowWidth.ToString() + 'x' + [Console]::WindowHeight.ToString())\"\r\n",
         )
         .expect("the resized ConPTY should remain writable");
-    wait_for_output(&mut session, &mut model, "101x33");
+    wait_for_output_before(&mut session, &mut model, "101x33", SHELL_START_TIMEOUT);
 
     session.restart().expect("a ConPTY session should restart");
     model = TerminalModel::new(101, 33);
@@ -298,7 +314,12 @@ fn windows_powershell_command_exits_without_an_explicit_exit_statement() {
     )
     .expect("PowerShell task should start");
     let mut model = TerminalModel::new(100, 24);
-    wait_for_output(&mut session, &mut model, "MUXT_TASK_DONE");
+    wait_for_output_before(
+        &mut session,
+        &mut model,
+        "MUXT_TASK_DONE",
+        SHELL_START_TIMEOUT,
+    );
     assert_eq!(wait_for_exit(&mut session), 0);
 }
 
