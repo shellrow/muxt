@@ -1055,7 +1055,7 @@ impl WorkspaceCommand {
             Self::MoveTabLeft => PreviousTab,
             Self::MoveTabRight | Self::CloseTabsRight => NextTab,
             Self::CloseOtherTabs => MultipleTabs,
-            Self::RestartTerminal | Self::TerminateTerminal | Self::ForceCloseTerminal => Session,
+            Self::TerminateTerminal | Self::ForceCloseTerminal => Session,
             _ => Pane,
         }
     }
