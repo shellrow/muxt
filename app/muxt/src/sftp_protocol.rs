@@ -171,9 +171,39 @@ impl<R: Read, W: Write> Client<R, W> {
     fn open(&mut self, path: &RemotePath, flags: u32) -> Result<Vec<u8>> {
         let mut body = paths(path);
         body.extend(flags.to_be_bytes());
-        body.extend(0u32.to_be_bytes());
+        if flags & 8 != 0 {
+            // SSH_FILEXFER_ATTR_PERMISSIONS for newly created upload payloads.
+            body.extend(4u32.to_be_bytes());
+            body.extend(0o600u32.to_be_bytes());
+        } else {
+            body.extend(0u32.to_be_bytes());
+        }
         self.handle(3, &body)
     }
+    fn file_size(&mut self, handle: &[u8]) -> Result<Option<u64>> {
+        // Check the opened handle, not a potentially stale directory entry.
+        self.id = self.id.wrapping_add(1);
+        let mut body = self.id.to_be_bytes().to_vec();
+        body.extend(string(handle));
+        self.send(8, &body)?; // SSH_FXP_FSTAT
+        let (kind, mut packet) = self.receive()?;
+        ensure!(packet.u32()? == self.id, "SFTP response id mismatch");
+        if kind == 101 {
+            let code = packet.u32()?;
+            if code == 8 {
+                // SSH_FX_OP_UNSUPPORTED
+                return Ok(None);
+            }
+            bail!("SFTP file status failed with code {code}");
+        }
+        ensure!(kind == 105, "invalid SFTP file attributes");
+        let flags = packet.u32()?;
+        if flags & 1 == 0 {
+            return Ok(None);
+        }
+        Ok(Some(packet.u64()?))
+    }
+
     fn read(&mut self, handle: &[u8], offset: u64) -> Result<Vec<u8>> {
         self.id = self.id.wrapping_add(1);
         let mut body = self.id.to_be_bytes().to_vec();
@@ -228,7 +258,10 @@ impl<R: Read, W: Write> Client<R, W> {
             }
             ensure!(kind == 104, "invalid directory reply");
             let count = packet.u32()?;
-            ensure!(count <= 32768, "SFTP directory reply has too many entries");
+            ensure!(
+                (1..=32768).contains(&count),
+                "invalid SFTP directory entry count"
+            );
             for _ in 0..count {
                 let name = packet.text()?;
                 let _long_name = packet.string()?;
@@ -300,6 +333,7 @@ impl<R: Read, W: Write> Client<R, W> {
         decision: TransferDecision,
     ) -> Result<()> {
         let handle = self.open(remote, 1)?;
+        let expected = self.file_size(&handle)?;
         let mut file = super::sftp::open_download_file(local)?;
         let existing = if decision == TransferDecision::Resume {
             file.metadata()?.len()
@@ -315,6 +349,10 @@ impl<R: Read, W: Write> Client<R, W> {
             if data.is_empty() {
                 break;
             }
+            ensure!(
+                expected.is_none_or(|size| offset.saturating_add(data.len() as u64) <= size),
+                "download source grew beyond its reported size"
+            );
             let verify = (existing.saturating_sub(offset) as usize).min(data.len());
             if verify > 0 {
                 let mut prefix = vec![0; verify];
@@ -328,6 +366,10 @@ impl<R: Read, W: Write> Client<R, W> {
             offset += data.len() as u64;
             self.report_progress(offset);
         }
+        ensure!(
+            expected.is_none_or(|size| offset == size),
+            "download ended before the reported file size"
+        );
         ensure!(
             offset >= existing,
             "resume rejected: local partial is longer than remote file"
@@ -355,10 +397,8 @@ impl<R: Read, W: Write> Client<R, W> {
             options.custom_flags(0x00200000);
         }
         let mut source = options.open(local)?;
-        ensure!(
-            source.metadata()?.is_file(),
-            "upload source is not a regular file"
-        );
+        let before = source.metadata()?;
+        ensure!(before.is_file(), "upload source is not a regular file");
         if decision == TransferDecision::Resume {
             let existing = self.open(remote, 1)?;
             let mut offset = 0;
@@ -404,6 +444,13 @@ impl<R: Read, W: Write> Client<R, W> {
                 self.report_progress(offset);
             }
             self.close(&handle)?;
+            let after = source.metadata()?;
+            ensure!(
+                offset == before.len()
+                    && after.len() == before.len()
+                    && before.modified().ok() == after.modified().ok(),
+                "upload source changed during transfer"
+            );
             if decision == TransferDecision::Rename {
                 let mut body = paths(&temporary);
                 body.extend(paths(remote));
@@ -518,6 +565,40 @@ mod tests {
             if let Ok(resolved) = result {
                 assert_eq!(resolved.as_str(), path);
             }
+        }
+    }
+
+    #[test]
+    fn download_rejects_early_eof_and_excess_data() {
+        for size in [0_u64, 2] {
+            let mut bytes = vec![0, 0, 0, 5, 2, 0, 0, 0, 3];
+            let mut attrs = 1u32.to_be_bytes().to_vec();
+            attrs.extend(size.to_be_bytes());
+            for (id, (kind, body)) in [
+                (102, string(b"handle")),
+                (105, attrs),
+                (103, string(b"x")),
+                (101, 1u32.to_be_bytes().to_vec()),
+                (101, 0u32.to_be_bytes().to_vec()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                bytes.extend((5 + body.len() as u32).to_be_bytes());
+                bytes.push(kind);
+                bytes.extend((id as u32 + 1).to_be_bytes());
+                bytes.extend(body);
+            }
+            let mut client = Client::new(Cursor::new(bytes), Vec::new()).expect("negotiation");
+            let root = tempfile::tempdir().expect("fixture");
+            let error = client
+                .download(
+                    &RemotePath::parse("/file").expect("path"),
+                    &root.path().join("partial"),
+                    TransferDecision::Rename,
+                )
+                .expect_err("size mismatch");
+            assert!(error.to_string().contains("size"), "{error}");
         }
     }
 

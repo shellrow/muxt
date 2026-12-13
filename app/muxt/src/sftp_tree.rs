@@ -48,35 +48,46 @@ fn check_local_type(path: &Path, directory: bool) -> Result<fs::Metadata> {
 }
 
 impl<R: Read, W: Write> Client<R, W> {
-    pub(super) fn delete_trees(&mut self, roots: &[RemotePath]) -> Result<()> {
+    pub(super) fn delete_trees(&mut self, roots: &[(RemotePath, bool)]) -> Result<()> {
         ensure!(
             !roots.is_empty() && roots.len() <= MAX_TREE_ENTRIES,
             "Invalid deletion selection"
         );
-        for (index, root) in roots.iter().enumerate() {
+        let selected = roots
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        ensure!(
+            selected.len() == roots.len(),
+            "Deletion selection contains duplicate paths"
+        );
+        let mut path_bytes = selected.iter().map(|path| path.len()).sum::<usize>();
+        ensure!(
+            path_bytes <= MAX_TREE_PATH_BYTES,
+            "Deletion tree exceeds path memory limit"
+        );
+        for (root, _) in roots {
             ensure!(
                 root.as_str() != "/",
                 "Cannot delete the remote filesystem root"
             );
-            self.remote_directory_chain(&root.parent())?;
             ensure!(
-                !roots
-                    .iter()
-                    .enumerate()
-                    .any(|(other_index, other)| other_index != index
-                        && (root == other
-                            || root.as_str().starts_with(&format!("{}/", other.as_str())))),
+                !root
+                    .as_str()
+                    .match_indices('/')
+                    .skip(1)
+                    .any(|(index, _)| selected.contains(&root.as_str()[..index])),
                 "Deletion selection contains overlapping paths"
             );
+            self.remote_directory_chain(&root.parent())?;
         }
         let mut stack = roots
             .iter()
             .cloned()
-            .map(|path| (path, 0usize))
+            .map(|(path, directory)| (path, 0usize, directory))
             .collect::<Vec<_>>();
         let mut plan = Vec::new();
-        let mut path_bytes = roots.iter().map(|path| path.as_str().len()).sum::<usize>();
-        while let Some((path, depth)) = stack.pop() {
+        while let Some((path, depth, expected_directory)) = stack.pop() {
             self.check_cancelled()?;
             ensure!(
                 depth <= MAX_TREE_DEPTH
@@ -88,6 +99,11 @@ impl<R: Read, W: Write> Client<R, W> {
                 .lstat(&path)?
                 .ok_or_else(|| anyhow::anyhow!("Item no longer exists: {}", path.as_str()))?;
             let directory = mode & 0o170000 == 0o040000;
+            ensure!(
+                directory == expected_directory,
+                "Item type changed since selection: {}",
+                path.as_str()
+            );
             if directory {
                 let entries: Vec<SftpEntry> = serde_json::from_str(&self.listing(&path)?)?;
                 for entry in entries {
@@ -101,7 +117,7 @@ impl<R: Read, W: Write> Client<R, W> {
                         path_bytes <= MAX_TREE_PATH_BYTES,
                         "Deletion tree exceeds path memory limit"
                     );
-                    stack.push((child, depth + 1));
+                    stack.push((child, depth + 1, entry.directory && !entry.symlink));
                 }
             }
             plan.push((path, directory));
@@ -450,9 +466,7 @@ impl<R: Read, W: Write> Client<R, W> {
             } else {
                 decision
             };
-            let staging = tempfile::Builder::new()
-                .prefix(".muxt-transfer-")
-                .tempdir_in(parent)?;
+            let staging = crate::storage::staging_directory(parent, ".muxt-transfer-")?;
             let partial = staging.path().join("payload");
             if exists && file_decision == TransferDecision::Resume {
                 let mut source = crate::sftp::open_download_file(&entry.local)?;
@@ -496,7 +510,7 @@ mod tests {
             .find(|path| Path::new(path).is_file())
             .expect("OpenSSH SFTP test server");
         run_sftp_directory_with_progress(
-            Path::new("sftp"),
+            Path::new("ssh"),
             &["-D".into(), server.into()],
             &operation,
             decision,
@@ -530,10 +544,32 @@ mod tests {
         std::os::unix::fs::symlink("missing", folder.join("broken-link")).expect("broken link");
         let file = root.join("other.txt");
         fs::write(&file, "remove").expect("file");
+        for selection in [
+            vec![(remote(&folder), false)],
+            vec![
+                (remote(&folder), true),
+                (remote(&folder.join("nested")), true),
+            ],
+            vec![(remote(&file), false), (remote(&file), false)],
+        ] {
+            assert!(
+                run(
+                    SftpOperation::DeleteItems(selection),
+                    TransferDecision::Overwrite,
+                    Arc::default()
+                )
+                .is_err()
+            );
+            assert!(folder.join("nested/.hidden").exists());
+            assert!(file.exists());
+        }
         // Validate the complete selection before removing anything.
         assert!(
             run(
-                SftpOperation::DeleteItems(vec![remote(&file), remote(&root.join("missing"))]),
+                SftpOperation::DeleteItems(vec![
+                    (remote(&file), false),
+                    (remote(&root.join("missing")), false)
+                ]),
                 TransferDecision::Overwrite,
                 Arc::default()
             )
@@ -541,7 +577,7 @@ mod tests {
         );
         assert!(file.exists());
         run(
-            SftpOperation::DeleteItems(vec![remote(&folder), remote(&file)]),
+            SftpOperation::DeleteItems(vec![(remote(&folder), true), (remote(&file), false)]),
             TransferDecision::Overwrite,
             Arc::default(),
         )
@@ -679,7 +715,7 @@ mod tests {
             let worker_cancelled = cancelled.clone();
             let worker = std::thread::spawn(move || {
                 run_sftp_directory_with_progress(
-                    Path::new("sftp"),
+                    Path::new("ssh"),
                     &["-D".into(), server.into()],
                     &worker_op,
                     TransferDecision::Rename,
