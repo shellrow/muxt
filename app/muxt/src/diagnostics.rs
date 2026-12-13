@@ -82,10 +82,17 @@ impl DiagnosticLogger {
         let mut line = serde_json::to_string(&record)?;
         line.push('\n');
         self.rotate_if_needed(line.len() as u64)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = options.open(&self.path)?;
+        anyhow::ensure!(file.metadata()?.is_file(), "invalid diagnostic log path");
         file.write_all(line.as_bytes())?;
         file.flush()?;
         if self.recent.len() == MAX_MEMORY_EVENTS {
@@ -96,11 +103,19 @@ impl DiagnosticLogger {
     }
 
     pub fn redacted_tail(&self) -> anyhow::Result<String> {
-        let mut file = match fs::File::open(&self.path) {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = match options.open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
             Err(error) => return Err(error.into()),
         };
+        anyhow::ensure!(file.metadata()?.is_file(), "invalid diagnostic log path");
         let length = file.metadata()?.len();
         if length > MAX_DIAGNOSTIC_TAIL_BYTES {
             use std::io::{Seek as _, SeekFrom};
@@ -166,12 +181,12 @@ fn redact_secrets(value: &str) -> String {
     static PRIVATE_KEY: OnceLock<Option<Regex>> = OnceLock::new();
     let key_value = KEY_VALUE.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b(password|passwd|token|authorization|api[_-]?key|secret)(["']?\s*[:=]\s*)("[^"\r\n]*(?:"|$)|'[^'\r\n]*(?:'|$)|[^\s,;]+)"#,
+            r#"(?i)\b(password|passwd|(?:access[_-]|refresh[_-]|id[_-])?token|authorization|api[_-]?key|(?:client[_-])?secret)(["']?\s*[:=]\s*)("(?:\\.|[^"\\\r\n])*(?:"|$)|'(?:\\.|[^'\\\r\n])*(?:'|$)|[^\s,;]+)"#,
         )
         .ok()
     });
     let uri_credentials = URI_CREDENTIALS
-        .get_or_init(|| Regex::new(r"(?i)([a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@]+(@)").ok());
+        .get_or_init(|| Regex::new(r"(?i)([a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s@]+(@)").ok());
     let private_key = PRIVATE_KEY.get_or_init(|| {
         Regex::new(
             r"(?s)-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)",
@@ -258,7 +273,7 @@ fn write_crash_report(
     });
     let path = directory.join(format!("crash-{timestamp}.json"));
     let bytes = serde_json::to_vec_pretty(&record)?;
-    fs::write(&path, bytes)?;
+    fs::File::create_new(&path)?.write_all(&bytes)?;
     Ok(path)
 }
 
@@ -298,12 +313,31 @@ mod tests {
         std::env::temp_dir().join(format!("muxt-{name}-{}-{nonce}", std::process::id()))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_log_rejects_symlinks_for_reads_and_writes() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let mut logger = DiagnosticLogger::new(directory.path(), 65536, 2, false).expect("logger");
+        let target = directory.path().join("other");
+        fs::write(&target, "original").expect("fixture file");
+        std::os::unix::fs::symlink(&target, logger.path()).expect("link");
+        assert!(logger.redacted_tail().is_err());
+        assert!(
+            logger
+                .log(DiagnosticLevel::Info, "test", "message")
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(target).expect("read"), "original");
+    }
+
     #[test]
     fn logger_redacts_bearer_json_and_truncated_private_keys() {
         let directory = tempfile::tempdir().unwrap();
         let mut logger = DiagnosticLogger::new(directory.path(), 65536, 2, false).unwrap();
         for message in [
             "Authorization: Bearer bearer-secret".to_string(),
+            r#"{"access_token":"abc\"quoted-tail", "client_secret":"client-value"}"#.to_string(),
+            "https://:no-user-password@example.test".to_string(),
             r#"{"password": "two word secret", "token":"json-secret"}"#.to_string(),
             format!(
                 "-----BEGIN OPENSSH PRIVATE KEY-----\n{}",
@@ -317,6 +351,9 @@ mod tests {
         let stored = fs::read_to_string(logger.path()).unwrap();
         for secret in [
             "bearer-secret",
+            "quoted-tail",
+            "client-value",
+            "no-user-password",
             "two word secret",
             "json-secret",
             "private-material",
