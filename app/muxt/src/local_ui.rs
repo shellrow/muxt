@@ -331,8 +331,7 @@ impl TerminalWorkspace {
         let task = cx.background_executor().spawn(async move {
             let path = preferences_path()?;
             let bytes = serde_json::to_vec_pretty(&prefs)?;
-            atomic_replace_workspace_file(&path, &bytes, |p, data| {
-                let mut f = fs::File::create(p)?;
+            atomic_replace_workspace_file(&path, &bytes, |f, data| {
                 f.write_all(data)?;
                 f.sync_all()
             })

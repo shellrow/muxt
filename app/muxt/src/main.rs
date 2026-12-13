@@ -300,6 +300,11 @@ enum PendingConfirmation {
         settings: Box<AppSettings>,
     },
     RunTask(String),
+    LaunchPane {
+        command: WorkspaceCommand,
+        pane_id: String,
+        shell: String,
+    },
     LaunchTemplate(String),
     SwitchWorkspace(String),
     DeleteRemote(Vec<(RemotePath, bool)>),
@@ -568,6 +573,16 @@ impl TerminalWorkspace {
         snapshot_path: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::initialize(settings, settings_warning, snapshot_path, None, cx)
+    }
+
+    fn initialize(
+        settings: AppSettings,
+        settings_warning: Option<String>,
+        snapshot_path: PathBuf,
+        project: Option<(&Path, &[String])>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let shell_profiles = discover_shell_profiles();
         let ssh_profiles = settings.merged_ssh_profiles();
         let (workspace_lock, lock_warning) = acquire_workspace_lock(&snapshot_path)
@@ -632,7 +647,7 @@ impl TerminalWorkspace {
                     &directory.join("logs"),
                     settings.diagnostic_log_max_bytes,
                     settings.diagnostic_log_files,
-                    settings.debug_logging,
+                    settings.debug_logging || settings.performance_tracing_enabled,
                 )
             }) {
                 Ok(logger) => (Some(logger), None),
@@ -644,34 +659,17 @@ impl TerminalWorkspace {
         if let Some(logger) = diagnostic_logger.as_mut() {
             let _ = logger.log(DiagnosticLevel::Info, "application", "Workspace starting");
         }
-        let pane = Self::create_pane(
-            first_id.clone(),
-            terminal_title(&default_profile, None, &shell_profiles),
-            default_profile.clone(),
-            configured_startup_directory(&settings),
-            PaneServices {
-                shell_profiles: &shell_profiles,
-                ssh_profiles: &ssh_profiles,
-                task_profiles: &settings.task_profiles,
-                shell_arguments: &settings.shell_arguments,
-                shell_environment: &settings.shell_environment,
-                login_shell: settings.login_shell,
-                output_events: &output_events,
-                scrollback_lines: settings.scrollback_lines,
-                ambiguous_width_is_wide: settings.ambiguous_width == 2,
-            },
-            cx,
-        );
+        let first_title = terminal_title(&default_profile, None, &shell_profiles);
         let mut workspace = Self {
             layout: DockLayout::new(DockNode::Tabs(DockTabs::new(
                 first_stack.clone(),
                 vec![DockTab::new(
                     first_id.clone(),
-                    pane.title.clone(),
-                    pane.shell.clone(),
+                    first_title.clone(),
+                    default_profile.clone(),
                 )],
             ))),
-            panes: vec![pane],
+            panes: Vec::new(),
             active_stack_id: first_stack,
             active_pane_id: first_id,
             shell_profiles,
@@ -781,7 +779,9 @@ impl TerminalWorkspace {
                 .snapshot_path
                 .with_extension("json.backup")
                 .exists();
-        if restored_snapshot {
+        if let Some((directory, profiles)) = project {
+            workspace.configure_project(directory, profiles, cx);
+        } else if restored_snapshot {
             match read_workspace_snapshot_from(&workspace.snapshot_path)
                 .and_then(|snapshot| workspace.restore_snapshot(snapshot, cx))
             {
@@ -801,7 +801,31 @@ impl TerminalWorkspace {
                     );
                 }
             }
-        } else {
+        }
+        // Do not run a placeholder shell (or its startup scripts) before
+        // restoring a saved layout or starting a project.
+        if workspace.panes.is_empty() {
+            let settings = &workspace.settings;
+            workspace.panes.push(Self::create_pane(
+                workspace.active_pane_id.clone(),
+                first_title,
+                default_profile,
+                configured_startup_directory(settings),
+                PaneServices {
+                    shell_profiles: &workspace.shell_profiles,
+                    ssh_profiles: &workspace.ssh_profiles,
+                    task_profiles: &settings.task_profiles,
+                    shell_arguments: &settings.shell_arguments,
+                    shell_environment: &settings.shell_environment,
+                    login_shell: settings.login_shell,
+                    output_events: &workspace.output_events,
+                    scrollback_lines: settings.scrollback_lines,
+                    ambiguous_width_is_wide: settings.ambiguous_width == 2,
+                },
+                cx,
+            ));
+        }
+        if project.is_none() && !restored_snapshot {
             let startup_profiles = workspace
                 .ssh_profiles
                 .iter()
@@ -1306,7 +1330,6 @@ impl TerminalWorkspace {
                     .cloned()
                     .unwrap_or_else(|| SharedString::from("main"))
             });
-        let _ = self.layout.focus_stack(&self.active_stack_id);
         self.active_pane_id = self
             .panes
             .iter()
@@ -1314,6 +1337,9 @@ impl TerminalWorkspace {
             .or_else(|| self.panes.first())
             .map(|pane| pane.id.clone())
             .unwrap_or_else(|| SharedString::from("terminal-1"));
+        let _ = self
+            .layout
+            .select_tab(&self.active_stack_id, &self.active_pane_id);
         self.next_pane = snapshot
             .next_pane
             .max(next_number_after_prefix(&self.panes, "terminal-"));
@@ -1331,7 +1357,8 @@ impl TerminalWorkspace {
             snapshot.terminal_font_size.clamp(8, 48)
         };
         self.search_options = snapshot.search_options;
-        self.search_error = None;
+        self.closed_tabs.clear();
+        self.reset_pane_bindings(cx);
         self.info_dialog = None;
         self.pending_confirmation = None;
         self.context_menu = None;
@@ -1477,17 +1504,22 @@ impl TerminalWorkspace {
         self.active_pane_id = first_id;
         self.next_pane = 2;
         self.next_stack = 2;
-        self.search_cancel.store(true, Ordering::Release);
-        self.search_pending = false;
-        self.search_navigation = None;
-        self.search_cache = SearchCacheState::default();
-        self.search_deadline = None;
-        self.search_matches.clear();
+        self.closed_tabs.clear();
+        self.reset_pane_bindings(cx);
         self.pending_confirmation = None;
         self.context_menu = None;
         self.mark_structure_changed();
         self.status = SharedString::from("Reset workspace");
         cx.notify();
+    }
+
+    // A restored pane can reuse an old ID with a new focus handle and model.
+    fn reset_pane_bindings(&mut self, cx: &mut Context<Self>) {
+        self.focus_subscriptions.clear();
+        self.focused_pane_id = None;
+        self.hovered_link = None;
+        self.command_navigation_index = None;
+        self.update_search_query(&self.search_query.clone(), cx);
     }
 
     fn terminate_all_sessions(&mut self) {
@@ -1699,11 +1731,15 @@ impl TerminalWorkspace {
             .borrow_mut()
             .write("\r\nrestarting session...\r\n");
         pane.reader_closed_deadline = None;
+        pane.reconnect_deadline = None;
+        pane.reconnect_attempts = 0;
         pane.lifecycle = if pane.shell.starts_with("ssh:") || pane.shell.starts_with("sftp:") {
             PaneLifecycle::Reconnecting
         } else {
             PaneLifecycle::Starting
         };
+        // Replies belong to the old child even when the pane retains its history.
+        drop(pane.model.borrow_mut().take_response_bytes());
         let restart_result = if let Some(session) = &mut pane.session {
             session.restart()
         } else {
@@ -2303,6 +2339,57 @@ impl TerminalWorkspace {
         true
     }
 
+    fn launch_target(&self, command: WorkspaceCommand) -> Option<(&str, &str)> {
+        match command {
+            WorkspaceCommand::ReopenClosedTab => self
+                .closed_tabs
+                .front()
+                .map(|pane| (pane.id.as_str(), pane.shell.as_str())),
+            WorkspaceCommand::SplitRight
+            | WorkspaceCommand::SplitDown
+            | WorkspaceCommand::DuplicateTab
+            | WorkspaceCommand::RestartTerminal => self
+                .active_pane()
+                .map(|pane| (pane.id.as_str(), pane.shell.as_str())),
+            _ => None,
+        }
+    }
+
+    fn confirm_pane_launch(&self, shell: &str) -> bool {
+        if let Some(id) = shell.strip_prefix("task:") {
+            return self
+                .settings
+                .task_profiles
+                .iter()
+                .any(|profile| profile.id == id && profile.confirm_before_run);
+        }
+        // Snapshot metadata can name an arbitrary executable. Splitting or
+        // reopening a tab must not implicitly run that command.
+        shell != "default"
+            && shell != self.settings.default_profile
+            && !self
+                .shell_profiles
+                .iter()
+                .any(|profile| profile.id().as_ref() == shell)
+    }
+
+    fn launch_pane(
+        &mut self,
+        command: WorkspaceCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            WorkspaceCommand::SplitRight => self.split_active(DockPlacement::Right, window, cx),
+            WorkspaceCommand::SplitDown => self.split_active(DockPlacement::Bottom, window, cx),
+            WorkspaceCommand::DuplicateTab => self.duplicate_active_tab(window, cx),
+            WorkspaceCommand::RestartTerminal => self.restart_active(cx),
+            WorkspaceCommand::ReopenClosedTab => self.reopen_closed_tab(cx),
+            _ => return,
+        }
+        self.focus_active_terminal_next_frame(window, cx);
+    }
+
     fn execute_command(&mut self, command_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let invoked_from_command_surface = self.palette_open || self.toolbar_menu.is_some();
         self.palette_open = false;
@@ -2435,8 +2522,25 @@ impl TerminalWorkspace {
             }
             WorkspaceCommand::NewWindow => self.open_new_window(cx),
             WorkspaceCommand::OpenLocalFiles => self.open_local_files(window, cx),
-            WorkspaceCommand::SplitRight => self.split_active(DockPlacement::Right, window, cx),
-            WorkspaceCommand::SplitDown => self.split_active(DockPlacement::Bottom, window, cx),
+            WorkspaceCommand::SplitRight
+            | WorkspaceCommand::SplitDown
+            | WorkspaceCommand::DuplicateTab
+            | WorkspaceCommand::RestartTerminal
+            | WorkspaceCommand::ReopenClosedTab => {
+                if let Some((pane_id, shell)) = self.launch_target(command)
+                    && self.confirm_pane_launch(shell)
+                {
+                    self.pending_confirmation = Some(PendingConfirmation::LaunchPane {
+                        command,
+                        pane_id: pane_id.to_owned(),
+                        shell: shell.to_owned(),
+                    });
+                    cx.notify();
+                } else {
+                    self.launch_pane(command, window, cx);
+                }
+                return;
+            }
             WorkspaceCommand::ClosePane => {
                 let selection = DockTabSelection::new(
                     self.active_stack_id.clone(),
@@ -2444,19 +2548,20 @@ impl TerminalWorkspace {
                 );
                 self.close_pane(&selection, window, cx);
             }
-            WorkspaceCommand::DuplicateTab => self.duplicate_active_tab(window, cx),
             WorkspaceCommand::CloseOtherTabs => self.close_other_tabs(window, cx),
             WorkspaceCommand::CloseTabsRight => self.close_tabs_right(window, cx),
             WorkspaceCommand::TogglePinTab => self.toggle_active_tab_pin(cx),
             WorkspaceCommand::RenameTab => self.show_rename_tab(window, cx),
-            WorkspaceCommand::RestartTerminal => self.restart_active(cx),
             WorkspaceCommand::TerminateTerminal => self.terminate_active(cx),
             WorkspaceCommand::ForceCloseTerminal => {
                 self.pending_confirmation = Some(PendingConfirmation::Command(command));
                 cx.notify();
             }
             WorkspaceCommand::SaveWorkspace => self.save_workspace(cx),
-            WorkspaceCommand::RestoreWorkspace => self.restore_saved_workspace(cx),
+            WorkspaceCommand::RestoreWorkspace => {
+                self.pending_confirmation = Some(PendingConfirmation::Command(command));
+                cx.notify();
+            }
             WorkspaceCommand::ResetWorkspace => {
                 self.pending_confirmation = Some(PendingConfirmation::Command(command));
                 cx.notify();
@@ -2599,7 +2704,6 @@ impl TerminalWorkspace {
                 self.set_font_size(self.terminal_font_size.saturating_sub(1), cx)
             }
             WorkspaceCommand::ResetZoom => self.set_font_size(self.settings.terminal_font_size, cx),
-            WorkspaceCommand::ReopenClosedTab => self.reopen_closed_tab(cx),
             WorkspaceCommand::ShowSettings => {
                 self.settings_query.clear();
                 self.settings_view = Default::default();
@@ -3096,9 +3200,13 @@ impl TerminalWorkspace {
         };
         match cx.open_window(options, move |window, cx| {
             let app = cx.new(|cx| {
-                let mut workspace = TerminalWorkspace::new(settings, None, snapshot_path, cx);
-                workspace.configure_project(&directory, &profiles, cx);
-                workspace
+                TerminalWorkspace::initialize(
+                    settings,
+                    None,
+                    snapshot_path,
+                    Some((&directory, &profiles)),
+                    cx,
+                )
             });
             if let Some(focus) = app.read(cx).active_pane().map(|pane| pane.focus.clone()) {
                 window.on_next_frame(move |window, cx| window.focus(&focus, cx));
@@ -3131,8 +3239,7 @@ impl TerminalWorkspace {
         } else {
             configured_profiles.to_vec()
         };
-        self.terminate_all_sessions();
-        self.panes.clear();
+        debug_assert!(self.panes.is_empty());
         let mut tabs = Vec::with_capacity(profiles.len());
         for (offset, profile) in profiles.iter().enumerate() {
             let index = offset + 1;
@@ -3211,46 +3318,58 @@ impl TerminalWorkspace {
         }
         match prompt {
             WorkspaceNamePrompt::Create => self.create_named_workspace(label.to_string(), cx),
-            WorkspaceNamePrompt::Rename => self.rename_named_workspace(label.to_string()),
+            WorkspaceNamePrompt::Rename => {
+                self.rename_named_workspace(label.to_string());
+                self.persist_settings();
+            }
         }
         self.workspace_name_prompt = None;
-        self.persist_settings();
         self.refresh_application_menus(cx);
         self.focus_active_terminal_next_frame(window, cx);
         cx.notify();
     }
 
     fn create_named_workspace(&mut self, label: String, cx: &mut Context<Self>) {
-        let id = unique_workspace_id(&label, &self.settings.named_workspaces);
-        let path = match named_workspace_snapshot_path(&id) {
-            Ok(path) => path,
+        match self.register_workspace(&label, &self.snapshot()) {
+            Ok(()) => self.status = SharedString::from(format!("Created workspace {label}")),
             Err(error) => {
-                self.status = SharedString::from(format!("Could not create workspace: {error}"));
-                return;
+                self.status = SharedString::from(format!("Could not create workspace: {error:#}"))
             }
-        };
-        if let Err(error) = write_workspace_snapshot_to(&path, &self.snapshot()) {
-            self.status = SharedString::from(format!("Could not create workspace: {error}"));
-            return;
         }
-        let lock = match acquire_workspace_lock(&path) {
-            Ok(lock) => lock,
-            Err(error) => {
-                self.status = SharedString::from(format!("Could not own workspace: {error}"));
-                return;
-            }
-        };
-        let now = unix_timestamp_ms();
-        self.settings.named_workspaces.push(NamedWorkspace {
+        cx.notify();
+    }
+
+    fn register_workspace(
+        &mut self,
+        label: &str,
+        snapshot: &TerminalWorkspaceSnapshot,
+    ) -> anyhow::Result<()> {
+        let mut settings = self.settings.clone();
+        let (id, path) = available_workspace_path(label, &settings.named_workspaces)?;
+        settings.named_workspaces.push(NamedWorkspace {
             id,
-            label: label.clone(),
-            last_opened_ms: now,
+            label: label.to_owned(),
+            last_opened_ms: unix_timestamp_ms(),
         });
+        settings.validate()?;
+        let index = settings_path()?;
+        if self.workspace_lock.is_some() {
+            write_workspace_snapshot_to(&self.snapshot_path, &self.snapshot())?;
+        }
+        let lock = create_workspace_snapshot(&path, snapshot)?;
+        if let Err(error) = settings.write(&index) {
+            // A directory sync failure may occur after either rename. Preserve the file.
+            anyhow::bail!(
+                "could not update settings: {error}. Snapshot retained at {}",
+                path.display()
+            );
+        }
+        self.settings = settings;
+        self.settings_modified = index.metadata().and_then(|m| m.modified()).ok();
         self.workspace_lock = Some(lock);
         self.snapshot_path = path;
-        self.status = SharedString::from(format!("Created workspace {label}"));
-        self.mark_structure_changed();
-        cx.notify();
+        self.autosave_deadline = None;
+        Ok(())
     }
 
     fn rename_named_workspace(&mut self, label: String) {
@@ -3278,7 +3397,6 @@ impl TerminalWorkspace {
             |workspace| format!("{} Copy", workspace.label),
         );
         self.create_named_workspace(label, cx);
-        self.persist_settings();
         self.refresh_application_menus(cx);
     }
 
@@ -3310,6 +3428,13 @@ impl TerminalWorkspace {
             self.status = SharedString::from(format!("Could not save current workspace: {error}"));
             return;
         }
+        let lock = match acquire_workspace_lock(&path) {
+            Ok(lock) => lock,
+            Err(error) => {
+                self.status = SharedString::from(format!("Could not switch workspace: {error}"));
+                return;
+            }
+        };
         let snapshot = match read_workspace_snapshot_from(&path) {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -3318,14 +3443,6 @@ impl TerminalWorkspace {
                 return;
             }
         };
-        let lock = match acquire_workspace_lock(&path) {
-            Ok(lock) => lock,
-            Err(error) => {
-                self.status = SharedString::from(format!("Could not switch workspace: {error}"));
-                return;
-            }
-        };
-        self.terminate_all_sessions();
         self.workspace_lock = Some(lock);
         self.snapshot_path = path;
         if let Err(error) = self.restore_snapshot(snapshot, cx) {
@@ -3341,9 +3458,9 @@ impl TerminalWorkspace {
         {
             workspace.last_opened_ms = unix_timestamp_ms();
         }
+        self.status = SharedString::from(format!("Switched to workspace {label}"));
         self.persist_settings();
         self.refresh_application_menus(cx);
-        self.status = SharedString::from(format!("Switched to workspace {label}"));
         cx.notify();
     }
 
@@ -3365,6 +3482,11 @@ impl TerminalWorkspace {
             self.status = SharedString::from("Workspace import failed: clipboard has no text");
             return;
         };
+        if source.len() as u64 > storage::MAX_STATE_BYTES {
+            self.status = "Workspace import failed: clipboard exceeds the 8 MiB limit".into();
+            cx.notify();
+            return;
+        }
         let snapshot = serde_json::from_str::<TerminalWorkspaceSnapshot>(&source)
             .map_err(anyhow::Error::from)
             .and_then(|snapshot| {
@@ -3378,26 +3500,19 @@ impl TerminalWorkspace {
                 return;
             }
         };
-        let label = "Imported Workspace".to_string();
-        let id = unique_workspace_id(&label, &self.settings.named_workspaces);
-        let path = match named_workspace_snapshot_path(&id) {
-            Ok(path) => path,
-            Err(error) => {
-                self.status = SharedString::from(format!("Workspace import failed: {error}"));
-                return;
+        match self
+            .register_workspace("Imported Workspace", &snapshot)
+            .and_then(|()| self.restore_snapshot(snapshot, cx))
+        {
+            Ok(()) => {
+                self.status = "Imported workspace".into();
+                self.refresh_application_menus(cx);
             }
-        };
-        if let Err(error) = write_workspace_snapshot_to(&path, &snapshot) {
-            self.status = SharedString::from(format!("Workspace import failed: {error}"));
-            return;
+            Err(error) => {
+                self.status = SharedString::from(format!("Workspace import failed: {error:#}"))
+            }
         }
-        self.settings.named_workspaces.push(NamedWorkspace {
-            id: id.clone(),
-            label,
-            last_opened_ms: unix_timestamp_ms(),
-        });
-        self.persist_settings();
-        self.switch_named_workspace(&id, cx);
+        cx.notify();
     }
 
     fn recover_workspace_backup(&mut self, cx: &mut Context<Self>) {
@@ -4021,7 +4136,8 @@ impl TerminalWorkspace {
             .or_else(current_working_directory)
             .unwrap_or_else(|| PathBuf::from("."));
         match SftpBrowserState::new(profile.id.clone(), profile.label.clone(), local_path) {
-            Ok(browser) => {
+            Ok(mut browser) => {
+                browser.connection_args = profile.native_sftp_args();
                 self.sftp_request_cancel.store(true, Ordering::Release);
                 self.sftp_request_sequence = self.sftp_request_sequence.wrapping_add(1);
                 for cancellation in self.sftp_cancellations.values() {
@@ -4058,10 +4174,10 @@ impl TerminalWorkspace {
         let Some(profile) = self
             .ssh_profiles
             .iter()
-            .find(|profile| profile.id == browser.profile_id)
+            .find(|profile| browser.matches_profile(profile))
             .cloned()
         else {
-            browser.error = Some("SSH profile is no longer available".into());
+            browser.error = Some("SSH profile changed or unavailable. Reopen the browser.".into());
             if let Ok(path) = RemotePath::parse(&self.sftp_ui.remote.view.directory) {
                 browser.remote_path = path;
                 browser.home_resolved = true;
@@ -4070,8 +4186,8 @@ impl TerminalWorkspace {
             cx.notify();
             return;
         };
-        let Some(program) = find_executable("sftp") else {
-            browser.error = Some("OpenSSH `sftp` was not found on PATH".into());
+        let Some(program) = find_executable("ssh") else {
+            browser.error = Some("OpenSSH `ssh` was not found on PATH".into());
             if let Ok(path) = RemotePath::parse(&self.sftp_ui.remote.view.directory) {
                 browser.remote_path = path;
                 browser.home_resolved = true;
@@ -4088,7 +4204,7 @@ impl TerminalWorkspace {
         } else {
             SftpOperation::List(browser.remote_path.clone())
         };
-        let arguments = profile.sftp_command_args();
+        let arguments = profile.native_sftp_args();
         self.sftp_request_cancel.store(true, Ordering::Release);
         self.sftp_request_cancel = Arc::new(AtomicBool::new(false));
         let cancelled = self.sftp_request_cancel.clone();
@@ -4292,21 +4408,21 @@ impl TerminalWorkspace {
         let Some(profile) = self
             .ssh_profiles
             .iter()
-            .find(|profile| profile.id == browser.profile_id)
+            .find(|profile| browser.matches_profile(profile))
             .cloned()
         else {
-            browser.error = Some("SSH profile is no longer available".into());
+            browser.error = Some("SSH profile changed or unavailable. Reopen the browser.".into());
             cx.notify();
             return;
         };
-        let Some(program) = find_executable("sftp") else {
-            browser.error = Some("OpenSSH `sftp` was not found on PATH".into());
+        let Some(program) = find_executable("ssh") else {
+            browser.error = Some("OpenSSH `ssh` was not found on PATH".into());
             cx.notify();
             return;
         };
         browser.busy = true;
         browser.error = None;
-        let arguments = profile.sftp_command_args();
+        let arguments = profile.native_sftp_args();
         self.sftp_request_cancel.store(true, Ordering::Release);
         self.sftp_request_cancel = Arc::new(AtomicBool::new(false));
         let cancelled = self.sftp_request_cancel.clone();
@@ -4545,21 +4661,19 @@ impl TerminalWorkspace {
             cx.notify();
             return;
         }
-        let directory = match tempfile::Builder::new()
-            .prefix(".muxt-transfer-")
-            .tempdir_in(&browser.local_path)
-        {
-            Ok(directory) => Arc::new(directory),
-            Err(error) => {
-                self.status =
-                    SharedString::from(format!("Could not reserve download storage: {error}"));
-                if let Some(browser) = &mut self.sftp_browser {
-                    browser.error = Some(self.status.to_string());
+        let directory =
+            match crate::storage::staging_directory(&browser.local_path, ".muxt-transfer-") {
+                Ok(directory) => Arc::new(directory),
+                Err(error) => {
+                    self.status =
+                        SharedString::from(format!("Could not reserve download storage: {error}"));
+                    if let Some(browser) = &mut self.sftp_browser {
+                        browser.error = Some(self.status.to_string());
+                    }
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
-                return;
-            }
-        };
+            };
         let partial = directory.path().join("payload");
         self.enqueue_sftp_transfer(
             SftpOperation::Download {
@@ -4642,24 +4756,27 @@ impl TerminalWorkspace {
         let Some(profile) = self
             .ssh_profiles
             .iter()
-            .find(|profile| profile.id == browser.profile_id)
+            .find(|profile| browser.matches_profile(profile))
             .cloned()
         else {
-            browser.transfers.fail(id, "SSH profile is unavailable");
+            browser.transfers.fail(
+                id,
+                "SSH profile changed or unavailable. Reopen the browser.",
+            );
             cx.notify();
             return;
         };
-        let Some(program) = find_executable("sftp") else {
+        let Some(program) = find_executable("ssh") else {
             browser
                 .transfers
-                .fail(id, "OpenSSH `sftp` was not found on PATH");
+                .fail(id, "OpenSSH `ssh` was not found on PATH");
             cx.notify();
             return;
         };
         browser.transfers.start(id, Instant::now());
         let cancelled = Arc::new(AtomicBool::new(false));
         self.sftp_cancellations.insert(id, cancelled.clone());
-        let arguments = profile.sftp_command_args();
+        let arguments = profile.native_sftp_args();
         let operation = transfer.operation.clone();
         let directory = matches!(
             operation,
@@ -4940,7 +5057,7 @@ impl TerminalWorkspace {
             self.add_terminal(&format!("tmux-new:{name}"), window, cx);
             return;
         }
-        let profile = match quick_connect_profile(&self.remote_value) {
+        let mut profile = match quick_connect_profile(&self.remote_value) {
             Ok(profile) => profile,
             Err(error) => {
                 self.status = SharedString::from(format!("Invalid remote destination: {error}"));
@@ -4948,6 +5065,7 @@ impl TerminalWorkspace {
                 return;
             }
         };
+        assign_unique_profile_id(&mut profile, &self.ssh_profiles);
         let id = self
             .ssh_profiles
             .iter()
@@ -5067,6 +5185,7 @@ impl TerminalWorkspace {
             {
                 pane.reconnect_deadline = None;
                 pane.reconnect_attempts = pane.reconnect_attempts.saturating_add(1);
+                drop(pane.model.borrow_mut().take_response_bytes());
                 match spawn_shell(
                     pane.shell.as_ref(),
                     pane.model.borrow().columns(),
@@ -5147,7 +5266,7 @@ impl TerminalWorkspace {
                     }
                     if !pane.custom_title {
                         let model = pane.model.borrow();
-                        let title = if !model.title().is_empty() {
+                        let title = if !model.title().trim().is_empty() {
                             Some(reported_terminal_title(model.title(), &self.shell_profiles))
                         } else if let Some(label) =
                             windows_shell_label(&pane.shell, &self.shell_profiles)
@@ -5164,6 +5283,7 @@ impl TerminalWorkspace {
                             })
                         };
                         if let Some(title) = title
+                            && !title.trim().is_empty()
                             && title != pane.title
                         {
                             pane.title = title;
@@ -5183,7 +5303,6 @@ impl TerminalWorkspace {
                             metadata_changed = true;
                         }
                     }
-                    flush_terminal_responses(&mut pane.model.borrow_mut(), &mut session);
                     pane.status.busy = false;
                     if let Some((lifecycle, message)) = remote_lifecycle {
                         pane.lifecycle = lifecycle;
@@ -5202,6 +5321,13 @@ impl TerminalWorkspace {
                     }
                     changed = true;
                     terminal_changed = true;
+                }
+                // Also retry on the periodic refresh when the child is waiting for a reply.
+                if let Err(error) = pane.model.borrow_mut().flush_responses(&mut session)
+                    && error.kind() != std::io::ErrorKind::WouldBlock
+                {
+                    self.status = format!("PTY response failed: {error}").into();
+                    changed = true;
                 }
                 let exit_code = session.try_exit_code();
                 if exit_code.is_some()
@@ -5250,7 +5376,7 @@ impl TerminalWorkspace {
                         } else {
                             DiagnosticLevel::Warning
                         },
-                        format!("Process exited in {} with status {code}", pane.title),
+                        format!("Process exited with status {code}"),
                     ));
                     changed = true;
                     terminal_changed = true;
@@ -5278,10 +5404,7 @@ impl TerminalWorkspace {
                                 ));
                                 diagnostic_events.push((
                                     DiagnosticLevel::Error,
-                                    format!(
-                                        "PTY output failed in {}: stream closed unexpectedly",
-                                        pane.title
-                                    ),
+                                    "PTY output failed: stream closed unexpectedly".into(),
                                 ));
                                 changed = true;
                             }
@@ -5301,7 +5424,7 @@ impl TerminalWorkspace {
                             ));
                             diagnostic_events.push((
                                 DiagnosticLevel::Error,
-                                format!("PTY output failed in {}: {error}", pane.title),
+                                format!("PTY output failed: {error}"),
                             ));
                             changed = true;
                             terminal_changed = true;
@@ -5371,15 +5494,8 @@ impl TerminalWorkspace {
                 pane.status.busy = false;
                 pane.lifecycle = PaneLifecycle::Failed(SharedString::from(error.to_string()));
             }
-            let output = session.drain_output();
-            if !output.is_empty() {
-                pane.model.borrow_mut().write_bytes(&output);
-                flush_terminal_responses(&mut pane.model.borrow_mut(), session);
-                pane.status.busy = false;
-                if !matches!(pane.lifecycle, PaneLifecycle::Failed(_)) {
-                    pane.lifecycle = PaneLifecycle::Idle;
-                }
-            }
+            // Only refresh_output drains bytes so input cannot bypass bell,
+            // title, working-directory or remote lifecycle processing.
             cx.notify();
         }
     }
@@ -6909,6 +7025,13 @@ impl TerminalWorkspace {
         if let Some(confirmation) = &self.pending_confirmation {
             let selection = match confirmation {
                 PendingConfirmation::ImportSettings { file, .. } => Some(file.clone()),
+                PendingConfirmation::LaunchPane { command, shell, .. } => {
+                    Some(format!("{}\n{}", command.title(), shell.escape_debug()))
+                }
+                PendingConfirmation::RunTask(id) | PendingConfirmation::LaunchTemplate(id) => {
+                    Some(id.escape_debug().to_string())
+                }
+                PendingConfirmation::OpenLink(url) => Some(url.escape_debug().to_string()),
                 PendingConfirmation::Paste { pane_id, text } => {
                     let title = self
                         .panes
@@ -6991,13 +7114,18 @@ impl TerminalWorkspace {
                 ),
                 PendingConfirmation::ImportSettings { .. } => (
                     "Replace current settings?",
-                    "This replaces your settings and profiles with the contents of the selected file. Missing settings use their defaults.",
+                    "Import only trusted files. Settings can run programs, set shell environments and start SSH connections. Missing fields use their defaults.",
                     "Import Settings",
                 ),
                 PendingConfirmation::DeleteProfile(_) => (
                     "Delete remote profile?",
                     "Existing terminal panes keep their current process, but this profile will no longer be available for new connections.",
                     "Delete Profile",
+                ),
+                PendingConfirmation::LaunchPane { .. } => (
+                    "Start this session?",
+                    "This action starts the displayed command or profile. Only continue if you trust the workspace and its working directory.",
+                    "Start Session",
                 ),
                 PendingConfirmation::RunTask(_) => (
                     "Run task profile?",
@@ -7026,8 +7154,13 @@ impl TerminalWorkspace {
                 ),
                 PendingConfirmation::Command(WorkspaceCommand::ImportWorkspace) => (
                     "Import workspace?",
-                    "A validated snapshot from the clipboard will be stored as a new named workspace and opened.",
+                    "This closes current processes and opens a new named workspace from the clipboard. Local shells start in the supplied directories. Import only trusted snapshots.",
                     "Import Workspace",
+                ),
+                PendingConfirmation::Command(WorkspaceCommand::RestoreWorkspace) => (
+                    "Restore saved workspace?",
+                    "This closes current processes and replaces unsaved changes with the saved layout.",
+                    "Restore Workspace",
                 ),
                 PendingConfirmation::Command(WorkspaceCommand::RecoverWorkspace) => (
                     "Recover workspace backup?",
@@ -7105,6 +7238,20 @@ impl TerminalWorkspace {
                                 this.delete_profile(&profile_id, cx);
                                 this.focus_profile_dialog(window, cx);
                             }
+                            PendingConfirmation::LaunchPane {
+                                command,
+                                pane_id,
+                                shell,
+                            } => {
+                                if this.launch_target(command)
+                                    == Some((pane_id.as_str(), shell.as_str()))
+                                {
+                                    this.launch_pane(command, window, cx);
+                                } else {
+                                    this.status =
+                                        "Session changed. Select the tab and try again.".into();
+                                }
+                            }
                             PendingConfirmation::RunTask(profile_id) => {
                                 this.run_task(&profile_id, window, cx);
                             }
@@ -7118,23 +7265,20 @@ impl TerminalWorkspace {
                             PendingConfirmation::DeleteLocal(items) => {
                                 this.focus_sftp_explorer(sftp_explorer::Side::Local, window, cx);
                                 this.run_local_sftp_operation(
-                                    sftp_explorer::LocalOperation::Delete(
-                                        items.into_iter().map(|(path, _)| path).collect(),
-                                    ),
+                                    sftp_explorer::LocalOperation::Delete(items),
                                     cx,
                                 );
                             }
                             PendingConfirmation::DeleteRemote(items) => {
                                 this.focus_sftp_explorer(sftp_explorer::Side::Remote, window, cx);
-                                this.run_sftp_mutation(
-                                    SftpOperation::DeleteItems(
-                                        items.into_iter().map(|(path, _)| path).collect(),
-                                    ),
-                                    cx,
-                                );
+                                this.run_sftp_mutation(SftpOperation::DeleteItems(items), cx);
                             }
                             PendingConfirmation::Command(WorkspaceCommand::ImportWorkspace) => {
                                 this.import_workspace(cx);
+                                this.focus_active_terminal_next_frame(window, cx);
+                            }
+                            PendingConfirmation::Command(WorkspaceCommand::RestoreWorkspace) => {
+                                this.restore_saved_workspace(cx);
                                 this.focus_active_terminal_next_frame(window, cx);
                             }
                             PendingConfirmation::Command(WorkspaceCommand::RecoverWorkspace) => {
@@ -7390,12 +7534,9 @@ impl TerminalWorkspace {
                                     AppSettings::default().replace_explicitly(&path)
                                 }) {
                                     Ok(()) => {
-                                        this.settings = settings_path()
-                                            .and_then(|path| AppSettings::load_or_create(&path))
-                                            .unwrap_or_default();
-                                        this.settings_error = None;
-                                        this.status =
-                                            SharedString::from("Settings reset to defaults");
+                                        this.settings_modified = None;
+                                        this.settings_check_deadline = Instant::now();
+                                        this.reload_settings_if_changed(cx);
                                     }
                                     Err(error) => {
                                         this.status = SharedString::from(format!(
@@ -7472,7 +7613,7 @@ impl TerminalWorkspace {
             self.settings.terminal_ligatures,
             settings,
             snapshot,
-            self.settings.debug_logging,
+            self.settings.debug_logging || self.settings.performance_tracing_enabled,
             log_path,
         );
         if !log_tail.is_empty() {
@@ -7646,11 +7787,14 @@ impl TerminalWorkspace {
                 if let Some(profile_id) = self
                     .sftp_browser
                     .as_ref()
+                    .filter(|browser| {
+                        self.ssh_profiles
+                            .iter()
+                            .any(|profile| browser.matches_profile(profile))
+                    })
                     .map(|browser| browser.profile_id.clone())
                 {
-                    self.sftp_request_sequence = self.sftp_request_sequence.wrapping_add(1);
-                    self.sftp_browser = None;
-                    self.info_dialog = None;
+                    self.close_sftp_browser(window, cx);
                     self.open_remote(&profile_id, true, cx);
                     self.focus_active_terminal_next_frame(window, cx);
                 }
@@ -7758,9 +7902,6 @@ impl TerminalWorkspace {
             "performance_tracing.toggle" => {
                 self.settings.performance_tracing_enabled =
                     !self.settings.performance_tracing_enabled;
-                if self.settings.performance_tracing_enabled {
-                    self.settings.debug_logging = true;
-                }
                 self.reconfigure_diagnostic_logger();
             }
             "profile.add" => {
@@ -8017,34 +8158,50 @@ impl TerminalWorkspace {
                     || settings.ssh_profiles != self.settings.ssh_profiles
                     || settings.ambiguous_width != self.settings.ambiguous_width
                     || settings.scrollback_lines != self.settings.scrollback_lines;
-                let requires_restart = settings.keymap != self.settings.keymap
+                let keymap_changed = settings.keymap != self.settings.keymap
                     || settings.keymap_macos != self.settings.keymap_macos
                     || settings.keymap_linux != self.settings.keymap_linux
                     || settings.keymap_windows != self.settings.keymap_windows;
                 self.terminal_font_size = settings.terminal_font_size;
                 self.navigator_visible = settings.navigator_visible;
                 self.navigator_width = settings.navigator_width;
+                let crash_reports_changed =
+                    settings.crash_reports_enabled != self.settings.crash_reports_enabled;
                 let logging_changed = settings.debug_logging != self.settings.debug_logging
+                    || settings.performance_tracing_enabled
+                        != self.settings.performance_tracing_enabled
                     || settings.diagnostic_log_files != self.settings.diagnostic_log_files
                     || settings.diagnostic_log_max_bytes != self.settings.diagnostic_log_max_bytes;
                 self.settings = settings;
                 cx.set_global(configured_theme(self.settings.theme));
                 self.ssh_profiles = self.settings.merged_ssh_profiles();
-                if requires_restart {
+                if keymap_changed {
                     apply_workspace_key_bindings(&self.settings, cx);
-                    self.refresh_application_menus(cx);
                 }
+                self.refresh_application_menus(cx);
                 if logging_changed {
                     self.reconfigure_diagnostic_logger();
                 }
                 self.settings_error = None;
-                self.status = SharedString::from(if requires_restart {
+                if crash_reports_changed
+                    && let Err(error) = configure_crash_reports(self.settings.crash_reports_enabled)
+                {
+                    self.status =
+                        format!("Settings reloaded. Crash reporting is unavailable: {error}")
+                            .into();
+                    return true;
+                }
+                self.status = SharedString::from(if keymap_changed {
                     "Reloaded settings and applied key binding changes"
                 } else if requires_new_session {
                     "Reloaded settings; profile and terminal limits apply to new sessions"
                 } else {
                     "Reloaded settings and applied changes"
                 });
+                true
+            }
+            Ok(_) if self.settings_error.take().is_some() => {
+                self.status = "Settings file is valid again".into();
                 true
             }
             Ok(_) => false,
@@ -8065,7 +8222,7 @@ impl TerminalWorkspace {
                     &directory.join("logs"),
                     self.settings.diagnostic_log_max_bytes,
                     self.settings.diagnostic_log_files,
-                    self.settings.debug_logging,
+                    self.settings.debug_logging || self.settings.performance_tracing_enabled,
                 )
             })
             .ok();
@@ -8654,13 +8811,13 @@ fn normalize_legacy_split_ratios(layout: DockLayout) -> DockLayout {
                 first,
                 second,
             } => DockNode::Split {
-                id,
                 axis,
-                ratio: if matches!(ratio, 320 | 680) {
+                ratio: if id.is_empty() && matches!(ratio, 320 | 680) {
                     500
                 } else {
                     ratio
                 },
+                id,
                 first: Box::new(normalize(*first)),
                 second: Box::new(normalize(*second)),
             },
@@ -9305,13 +9462,6 @@ fn render_workspace_context_menu(
             .child(anchored_context_menu(anchor, menu)),
         guic::core::OverlayPriority::MODAL,
     )
-}
-
-fn flush_terminal_responses(model: &mut TerminalModel, session: &mut LocalPtySession) {
-    let responses = model.take_response_bytes();
-    if !responses.is_empty() {
-        let _ = session.write(&responses);
-    }
 }
 
 fn needs_client_titlebar(decorations: gpui::Decorations, fullscreen: bool) -> bool {
@@ -10036,6 +10186,15 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn assign_unique_profile_id(profile: &mut SshProfile, existing: &[SshProfile]) {
+    let base = profile.id.clone();
+    let mut suffix = 2;
+    while existing.iter().any(|p| p.id == profile.id) {
+        profile.id = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+}
+
 fn quick_connect_profile(destination: &str) -> anyhow::Result<SshProfile> {
     let destination = destination.trim();
     anyhow::ensure!(
@@ -10336,8 +10495,15 @@ fn main() -> std::process::ExitCode {
         // A GUI launch without an attached console needs no reset.
         unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) };
     }
-    let startup_failed = Arc::new(AtomicBool::new(false));
-    let startup_failure = startup_failed.clone();
+    // Cocoa may terminate the process with success instead of returning from
+    // the event loop. Reject invalid state paths before starting the GUI.
+    let snapshot_path = match workspace_snapshot_path() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("Muxt could not initialize its state directory: {error:#}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let application = gpui_platform::application();
     #[cfg(target_os = "macos")]
     application.on_reopen(reopen_application);
@@ -10345,17 +10511,13 @@ fn main() -> std::process::ExitCode {
         guic::init(cx);
         #[cfg(target_os = "macos")]
         cx.on_action(handle_windowless_command);
-        if let Err(error) = open_application_window(cx) {
+        if let Err(error) = open_application_window(snapshot_path, cx) {
             eprintln!("Muxt could not open its terminal workspace window: {error:#}");
-            startup_failure.store(true, Ordering::Release);
-            cx.quit();
+            // The first window failed, so there is no live workspace to save.
+            std::process::exit(1);
         }
     });
-    if startup_failed.load(Ordering::Acquire) {
-        std::process::ExitCode::FAILURE
-    } else {
-        std::process::ExitCode::SUCCESS
-    }
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(target_os = "macos")]
@@ -10364,7 +10526,9 @@ fn reopen_application(cx: &mut App) {
     {
         window.update(cx, |_, window, _| window.activate_window())
     } else {
-        open_application_window(cx).map(|_| ())
+        workspace_snapshot_path()
+            .and_then(|path| open_application_window(path, cx))
+            .map(|_| ())
     };
     if let Err(error) = result {
         eprintln!("Muxt could not reopen its terminal workspace window: {error:#}");
@@ -10386,7 +10550,10 @@ fn handle_windowless_command(action: &InvokeCommand, cx: &mut App) {
     }
 }
 
-fn open_application_window(cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Root>> {
+fn open_application_window(
+    snapshot_path: PathBuf,
+    cx: &mut App,
+) -> anyhow::Result<gpui::WindowHandle<Root>> {
     let (settings, mut settings_warning) =
         match settings_path().and_then(|path| AppSettings::load_or_create(&path)) {
             Ok(settings) => (settings, None),
@@ -10424,9 +10591,6 @@ fn open_application_window(cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Ro
         &initial_ssh_profiles,
     ));
 
-    let snapshot_path = workspace_snapshot_path().unwrap_or_else(|_| {
-        std::env::temp_dir().join(format!("muxt-{}-workspace.json", std::process::id()))
-    });
     #[cfg(target_os = "macos")]
     let snapshot_path = cx
         .try_global::<LastClosedWorkspace>()
@@ -11243,6 +11407,27 @@ mod tests {
     }
 
     #[test]
+    fn new_workspace_never_overwrites_a_locked_or_unindexed_snapshot() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let path = directory.path().join("named.json");
+        let snapshot = sample_snapshot();
+        let lock = acquire_workspace_lock(&path).expect("owner");
+        assert!(create_workspace_snapshot(&path, &snapshot).is_err());
+        assert!(!path.exists());
+        drop(lock);
+        let lock = create_workspace_snapshot(&path, &snapshot).expect("create");
+        assert!(acquire_workspace_lock(&path).is_err());
+        drop(lock);
+        fs::write(&path, b"orphaned data").expect("existing snapshot");
+        assert!(create_workspace_snapshot(&path, &snapshot).is_err());
+        assert_eq!(fs::read(&path).expect("snapshot"), b"orphaned data");
+        let other = directory.path().join("other.json");
+        fs::write(other.with_extension("json.backup"), b"backup").expect("backup");
+        assert!(create_workspace_snapshot(&other, &snapshot).is_err());
+        assert!(!other.exists());
+    }
+
+    #[test]
     fn workspace_snapshot_atomic_write_and_backup_recovery() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -11296,8 +11481,7 @@ mod tests {
         let original = b"previous durable workspace";
         fs::write(&path, original).expect("existing workspace should be written");
 
-        let error = atomic_replace_workspace_file(&path, b"replacement", |temporary, bytes| {
-            let mut file = fs::File::create(temporary)?;
+        let error = atomic_replace_workspace_file(&path, b"replacement", |file, bytes| {
             file.write_all(&bytes[..4])?;
             Err(std::io::Error::new(
                 std::io::ErrorKind::StorageFull,
@@ -11383,6 +11567,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn settings_conflict_does_not_switch_the_workspace_or_lose_its_lock(cx: &mut TestAppContext) {
+        cx.update(guic::init);
+        let root = tempfile::tempdir().expect("fixture");
+        let path = root.path().join("current.json");
+        let settings = AppSettings {
+            default_profile: "missing-test-shell".into(),
+            ..AppSettings::default()
+        };
+        let (workspace, cx) =
+            cx.add_window_view(|_, cx| TerminalWorkspace::new(settings, None, path.clone(), cx));
+        workspace.update(cx, |workspace, _| {
+            let label = format!("audit-{}", std::process::id());
+            let snapshot = workspace.snapshot();
+            workspace
+                .settings
+                .source_bytes
+                .replace(Some(b"stale".to_vec()));
+            let (id, orphan) = available_workspace_path(&label, &[]).expect("new path");
+            let error = workspace
+                .register_workspace(&label, &snapshot)
+                .expect_err("conflicting settings");
+            assert!(error.to_string().contains("settings changed on disk"));
+            assert_eq!(workspace.snapshot_path, path);
+            assert!(workspace.settings.named_workspaces.is_empty());
+            assert!(acquire_workspace_lock(&path).is_err());
+            assert_eq!(
+                read_workspace_snapshot_from(&orphan).expect("retained copy"),
+                snapshot
+            );
+            assert_ne!(
+                available_workspace_path(&label, &[]).expect("retry path").0,
+                id
+            );
+            fs::remove_file(orphan).expect("clean up test snapshot");
+        });
+    }
+
+    #[gpui::test]
     fn workspace_restore_does_not_launch_tasks_or_unrecognized_commands(cx: &mut TestAppContext) {
         cx.update(guic::init);
         let directory = tempfile::tempdir().expect("workspace fixture");
@@ -11418,6 +11640,26 @@ mod tests {
                 assert!(pane.session.is_none());
                 assert!(matches!(pane.lifecycle, PaneLifecycle::Disconnected));
                 assert_eq!(pane.shell.as_ref(), shell);
+                assert!(command_is_available(
+                    WorkspaceCommand::RestartTerminal,
+                    workspace.command_availability()
+                ));
+                assert!(workspace.confirm_pane_launch(shell));
+                for command in [
+                    WorkspaceCommand::SplitRight,
+                    WorkspaceCommand::DuplicateTab,
+                    WorkspaceCommand::RestartTerminal,
+                ] {
+                    assert_eq!(
+                        workspace.launch_target(command),
+                        Some(("terminal-1", shell))
+                    );
+                }
+                workspace.closed_tabs.push_front(pane_snapshot(pane));
+                assert_eq!(
+                    workspace.launch_target(WorkspaceCommand::ReopenClosedTab),
+                    Some(("terminal-1", shell))
+                );
             });
         }
     }
@@ -11551,7 +11793,18 @@ mod tests {
             680,
         ));
 
-        let layout = normalize_legacy_split_ratios(layout);
+        let mut legacy = serde_json::to_value(&layout).expect("serialize current layout");
+        assert_eq!(
+            normalize_legacy_split_ratios(layout.clone()).root(),
+            layout.root()
+        );
+        legacy["root"]["Split"]
+            .as_object_mut()
+            .expect("split object")
+            .remove("id");
+        let layout = normalize_legacy_split_ratios(
+            serde_json::from_value(legacy).expect("deserialize legacy layout"),
+        );
         let DockNode::Split { ratio, .. } = layout.root() else {
             panic!("layout should remain split");
         };
@@ -11685,6 +11938,27 @@ mod tests {
     }
 
     #[test]
+    fn quick_connect_and_queued_operations_cannot_switch_to_another_host_by_id() {
+        let mut original = quick_connect_profile("user@host").expect("profile");
+        let mut other = quick_connect_profile("user-host").expect("colliding profile");
+        assert_eq!(original.id, other.id);
+        assign_unique_profile_id(&mut other, std::slice::from_ref(&original));
+        assert_ne!(original.id, other.id);
+
+        let root = tempfile::tempdir().expect("fixture");
+        let mut browser = SftpBrowserState::new(
+            original.id.clone(),
+            original.label.clone(),
+            root.path().into(),
+        )
+        .expect("browser");
+        browser.connection_args = original.native_sftp_args();
+        assert!(browser.matches_profile(&original));
+        original.host = "updated-host".into();
+        assert!(!browser.matches_profile(&original));
+    }
+
+    #[test]
     fn quick_connect_inherits_ports_only_when_not_explicit() {
         for target in ["test-alias", "user@test-alias", "[::1]"] {
             let profile = quick_connect_profile(target).expect("implicit port");
@@ -11714,6 +11988,14 @@ mod tests {
             .expect("IPv6 destination should be valid");
         assert_eq!(ipv6.host, "2001:db8::1");
         assert_eq!(ipv6.port, 2200);
+        assert_eq!(
+            ipv6.sftp_command_args(),
+            ["-P", "2200", "--", "user@[2001:db8::1]"]
+        );
+        assert_eq!(
+            ipv6.native_sftp_args(),
+            ["-p", "2200", "--", "user@2001:db8::1"]
+        );
 
         for invalid in [
             "-oProxyCommand=bad",
