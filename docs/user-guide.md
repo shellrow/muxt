@@ -21,6 +21,11 @@ validation, Muxt asks you to confirm replacing your current settings and
 profiles. Fields missing from the file take their default values. Shell and
 scrollback changes apply when you open a new terminal.
 
+Review exports before sharing. They can still contain hosts, usernames, remote
+paths, port forwards and workspace names. Exports cannot restore all settings.
+Only import trusted files. A hand-edited file can supply shell arguments,
+environment variables, tasks and startup connections that run under your account.
+
 The following example adds an SSH profile and a workspace template. Replace the
 host and absolute paths with your own values.
 
@@ -74,17 +79,21 @@ conflict. Keep your unsaved edits or discard them and reload the file.
 
 ## Workspaces
 
-Workspace layouts are saved automatically in `workspace.json`. Restoration
-starts new local shells; it cannot resume terminated processes or recover
-terminal output. Tasks, remote sessions, and tmux attachments restore stopped.
+The default layout saves to `workspace.json` after a delay (500 ms by default).
+Restoring it starts new local shells. It cannot resume processes or recover
+terminal output. Tasks, remote sessions and tmux attachments restore stopped.
+Review the profile before confirming a restart.
 
 The Workspace menu manages named workspaces, imports, exports, and backups.
 Creating or duplicating a workspace preserves the current layout. Switching
-saves the active workspace and asks before closing its processes. Exported files
-contain layout and restart metadata, not process memory or terminal contents.
-Recover Workspace Backup can load an existing legacy backup; current saves do
-not create rotating backups. Invalid snapshots are preserved, and recovery
-workspaces save separately.
+saves the active workspace and asks before closing its processes. Export copies
+JSON to the clipboard. It can include titles, local paths and profile IDs.
+Import reads clipboard JSON. Review its source before restoring a layout.
+
+Muxt tries an existing legacy `.json.backup` if the primary snapshot cannot be
+read or validated. A later save can replace the primary. If neither loads,
+the recovery window saves separately on close. Current saves do not rotate
+backups. Before attempting repairs, quit Muxt and copy the entire state directory.
 
 Workspace > Open Project Directory opens an existing directory in a separate
 window. Templates appear in the command palette as `Workspace: <label>` and
@@ -99,7 +108,9 @@ workspace. On Windows and Linux, closing the last window exits the application.
 
 ## Remote sessions
 
-Quick Connect starts an SSH or interactive SFTP session. Profiles discovered
+**Quick Connect SSH** opens a terminal. **Quick Connect SFTP** opens the native
+file browser. For an interactive session, select **SFTP Terminal** for a profile
+in the command palette. Profiles discovered
 from `~/.ssh/config` use their aliases, so OpenSSH applies its configuration,
 including `Include`, `ProxyJump`, `Match`, agents, and host-key checks. An omitted
 Quick Connect port uses the OpenSSH configuration; `host:port` overrides it.
@@ -110,7 +121,12 @@ same order. Hosts discovered from OpenSSH configuration follow the saved profile
 
 Profiles in settings can specify reconnection policy, keepalive intervals,
 startup connections, a remote working directory, and local or remote port
-forwarding. OpenSSH handles authentication and forwarding.
+forwarding. Startup connections run in new windows without a project or a
+saved layout. Muxt passes configured forwards only to SSH terminals. With
+`use_ssh_config` enabled, the profile ID is the OpenSSH alias. Explicit host,
+user, port, identity file and remote working directory are ignored. Otherwise,
+the SSH working directory option assumes a POSIX-compatible remote shell.
+See [SSH authentication](security.md#ssh-authentication) for browser restrictions.
 
 ## Clipboard and terminal history
 
@@ -151,8 +167,10 @@ shown local directory; external files can be dropped onto the remote pane.
 | Backspace | Open parent directory |
 
 Right-click for other actions, including copying paths and deleting entries.
-Deletion requires confirmation. Folder deletion includes hidden entries and
-removes links without following their targets.
+**Deletion in either pane is permanent**, including on the local side. Check
+the path before confirming. Folder deletion includes hidden entries and
+removes links without following their targets. Use the separate local file
+explorer for Trash or Recycle Bin support.
 
 Folder transfers include nested and empty folders and hidden files. Trees with
 symlinks or special files are rejected before creating the destination.
@@ -173,9 +191,11 @@ has at most 512 columns, 256 rows, and 32,768 cells. Scrollback is limited by bo
 the configured line count and a 16 MiB history allocation budget per pane.
 These are not limits on total application memory.
 
-Native SFTP permits sixteen simultaneous operations across the application.
-Recursive transfers are limited to 32,768 entries, 64 directory levels, and
-16 MiB of path storage. `sftp_transfer_timeout_seconds` defaults to 3,600 and
+Native SFTP permits sixteen simultaneous operations per process. Each browser
+can run three transfers at a time and retain 256 queue entries. Remote paths
+are limited to 4,096 UTF-8 bytes. Listings are bounded by 32,768 entries and
+8 MiB of listing data. Recursive transfers are limited to 32,768 entries,
+64 directory levels and 16 MiB of path storage. `sftp_transfer_timeout_seconds` defaults to 3,600 and
 accepts values from 30 to 86,400.
 
 ## Diagnostics

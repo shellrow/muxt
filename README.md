@@ -50,7 +50,8 @@ published for installation with `cargo install muxt`.
 
 All platforms use Rust 1.95.0, pinned in `rust-toolchain.toml`.
 With rustup installed, Cargo selects this toolchain automatically. SSH and SFTP
-require the OpenSSH client tools on `PATH`; local terminals work without them.
+use `ssh` on `PATH`. Interactive SFTP also needs `sftp`. Local terminals work
+without either tool.
 
 On Ubuntu, install the build and runtime dependencies.
 
@@ -59,9 +60,6 @@ sudo apt-get update
 sudo apt-get install build-essential pkg-config libasound2-dev libfontconfig1-dev \
   libxkbcommon-x11-dev libx11-xcb-dev libwayland-dev libegl1 libvulkan1 openssh-client
 ```
-
-CI runs tests and Clippy on all three platforms. This does not cover native
-rendering, input methods, accessibility, or installer behavior.
 
 ### Build and run
 
@@ -81,7 +79,7 @@ cargo run -p muxt --locked
 
 ## Getting started
 
-Muxt opens a local shell on launch. Use **+** to add a terminal with a shell
+On first launch, Muxt opens a local shell. Use **+** to add a terminal with a shell
 profile, **Split** to arrange panes, or the command palette to find an action.
 
 | Action | macOS | Windows / Linux |
@@ -96,7 +94,7 @@ profile, **Split** to arrange panes, or the command palette to find an action.
 | Save workspace | Command+Shift+S | Ctrl+Shift+S |
 
 These are the defaults for a new configuration. Search the command palette for
-**Quick Connect** to start SSH or SFTP, or select a profile discovered from
+**Quick Connect** to start SSH or open the SFTP browser, or select a profile from
 `~/.ssh/config`. OpenSSH handles authentication and host-key verification.
 The native SFTP browser requires an already trusted host and noninteractive
 credentials, such as an SSH key or agent.
@@ -113,7 +111,7 @@ Settings and workspace state are stored in:
 | --- | --- |
 | macOS | `~/Library/Application Support/muxt/` |
 | Linux | `$XDG_STATE_HOME/muxt/` or `~/.local/state/muxt/` |
-| Windows | `%LOCALAPPDATA%\muxt\` |
+| Windows | `%LOCALAPPDATA%\muxt\` or `%APPDATA%\muxt\` |
 
 Use **Settings** in the command palette or edit `settings.json` in that directory.
 Settings include terminal appearance, key bindings, shell arguments and

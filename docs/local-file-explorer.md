@@ -18,7 +18,8 @@ clickable ancestors, filesystem roots, and Windows drives provide quick navigati
 
 Saved places, hidden-file visibility, and the dual-pane preference persist in
 `file-explorer.json` beside settings. History and selection last only for the
-session. Each pane retains up to 100 history entries; up to 64 places can be saved.
+session. All windows share one preferences file and the last write wins.
+Each pane retains up to 100 history entries; up to 64 places can be saved.
 
 Sort by Name, Size, Kind, or Modified, with folders first. Shift selects a range;
 Ctrl/Command toggles individual items. Hidden files include dotfiles and entries
