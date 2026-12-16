@@ -838,6 +838,15 @@ impl TerminalLine {
         self.wrapped
     }
 
+    fn is_unused(&self) -> bool {
+        !self.wrapped
+            && self.cells().iter().all(|cell| {
+                cell.text.as_ref() == " "
+                    && cell.style == TerminalStyle::default()
+                    && cell.hyperlink.is_none()
+            })
+    }
+
     fn resize(&mut self, columns: usize) {
         self.cells.resize(columns, TerminalCell::default());
         self.repair_widths();
@@ -2893,14 +2902,7 @@ impl TerminalModel {
                 let mut removed = 0;
                 while self.lines.len() > rows
                     && self.lines.len() > self.cursor.row + 1
-                    && self.lines.last().is_some_and(|line| {
-                        !line.wrapped
-                            && line.cells().iter().all(|cell| {
-                                cell.text.as_ref() == " "
-                                    && cell.style == TerminalStyle::default()
-                                    && cell.hyperlink.is_none()
-                            })
-                    })
+                    && self.lines.last().is_some_and(TerminalLine::is_unused)
                 {
                     self.lines.pop();
                 }
@@ -3074,6 +3076,15 @@ impl TerminalModel {
             })
             .copied()
         {
+            // A split can change both dimensions at once. Consume unused space
+            // below the cursor before pushing a wrapped prompt into history.
+            while !self.modes.alternate_screen
+                && reflowed.len() > rows
+                && reflowed.len() > position.row + 1
+                && reflowed.last().is_some_and(TerminalLine::is_unused)
+            {
+                reflowed.pop();
+            }
             let span = reflowed
                 .get(position.row)
                 .and_then(|line| line.cells.get(position.column))
@@ -3126,9 +3137,10 @@ impl TerminalModel {
                 let selection_start = anchor.row.min(head.row);
                 let selection_end = anchor.row.max(head.row);
                 let live_start = total_rows.saturating_sub(rows);
-                let desired_start = selection_end
-                    .saturating_add(1)
-                    .saturating_sub(rows)
+                // Move only as far as needed to keep the selection visible.
+                let desired_start = live_start
+                    .saturating_sub(self.viewport_offset)
+                    .max(selection_end.saturating_add(1).saturating_sub(rows))
                     .min(selection_start)
                     .min(live_start);
                 self.viewport_offset = live_start
@@ -7614,6 +7626,34 @@ mod tests {
         let mut model = TerminalModel::new(8, 1);
         model.write("A\x1b[3b");
         assert_eq!(model.lines()[0].text(), "AAAA");
+    }
+
+    #[test]
+    fn pane_resize_uses_blank_space_before_moving_output_to_history() {
+        let mut model = TerminalModel::new(16, 8);
+        model.write("prompt> line");
+        model.resize(8, 4);
+        assert!(model.scrollback().is_empty());
+        assert_eq!(model.lines()[0].text(), "prompt>");
+        assert_eq!(model.lines()[1].text(), "line");
+        assert_eq!(model.cursor(), TerminalPosition { row: 1, column: 4 });
+        model.write("!\r\nnext");
+        model.resize(16, 3);
+        assert_eq!(model.lines()[0].text(), "prompt> line!");
+        assert_eq!(model.lines()[1].text(), "next");
+    }
+
+    #[test]
+    fn pane_resize_keeps_a_visible_search_selection_in_the_live_view() {
+        let mut model = TerminalModel::new(16, 4);
+        model.write("old\r\nolder\r\nthird\r\nmatch\r\nprompt");
+        let result = model.search("match", false)[0];
+        assert!(model.reveal_search_match(result));
+        assert_eq!(model.viewport_offset(), 0);
+        model.resize(10, 4);
+        assert_eq!(model.viewport_offset(), 0);
+        assert_eq!(model.selected_text().as_deref(), Some("match"));
+        assert_eq!(model.viewport_lines()[3].text(), "prompt");
     }
 
     #[test]
