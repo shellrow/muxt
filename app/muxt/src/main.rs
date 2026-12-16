@@ -16,6 +16,8 @@ mod sftp_explorer;
 mod sftp_protocol;
 mod sftp_ui;
 mod storage;
+mod toolbar;
+use toolbar::Tool;
 mod workspace_storage;
 use gpui::prelude::FluentBuilder as _;
 use workspace_storage::*;
@@ -368,6 +370,8 @@ enum WorkspaceContextMenuEvent {
 enum ToolbarMenuKind {
     #[cfg(target_os = "windows")]
     Application(usize),
+    #[cfg(windows)]
+    ApplicationList,
     NewTerminal,
     Split,
     More,
@@ -1163,7 +1167,10 @@ impl TerminalWorkspace {
             has_multiple_panes: matches!(self.layout.root(), DockNode::Split { .. }),
             tab_index,
             tab_count,
-            has_search_results: !self.search_matches.is_empty(),
+            has_search_results: self.search_open
+                && (self.search_pending
+                    || self.search_deadline.is_some()
+                    || !self.search_matches.is_empty()),
             has_closed_tab: !self.closed_tabs.is_empty(),
             can_persist: self.workspace_lock.is_some(),
             has_saved_workspace: self.snapshot_path.is_file(),
@@ -1306,16 +1313,11 @@ impl TerminalWorkspace {
                 if let Some(session) = &mut restored.session {
                     let _ = session.resize(pane.columns.max(1), pane.rows.max(1));
                 }
-                restored.status.dirty = pane.dirty;
+                // The new process owns its activity indicators and terminal output.
                 restored.custom_title = pane.custom_title;
                 if !restored.custom_title {
                     restored.title = reported_terminal_title(&restored.title, &self.shell_profiles);
                 }
-                restored.status.busy = !restore_stopped && pane.busy && restored.status.is_running();
-                restored.model.borrow_mut().write(&format!(
-                    "restored workspace metadata; previous process state: {}\r\n",
-                    lifecycle_snapshot_label(pane.lifecycle)
-                ));
                 restored
             })
             .collect::<Vec<_>>();
@@ -1656,6 +1658,7 @@ impl TerminalWorkspace {
             stack_id.clone(),
             DockTab::new(pane_id.clone(), title, shell),
         ) {
+            self.pane_zoomed = false;
             let _ = self.layout.resize_split(&stack_id, 500);
             self.active_stack_id = stack_id;
             self.active_pane_id = pane_id;
@@ -2331,7 +2334,11 @@ impl TerminalWorkspace {
             return false;
         }
         match write_workspace_snapshot_to(&self.snapshot_path, &self.snapshot()) {
-            Ok(_) => self.status = SharedString::from("Workspace autosaved"),
+            Ok(_) => {
+                if self.status.starts_with("Workspace autosave failed:") {
+                    self.status = SharedString::default();
+                }
+            }
             Err(error) => {
                 self.status = SharedString::from(format!("Workspace autosave failed: {error}"));
             }
@@ -2692,6 +2699,7 @@ impl TerminalWorkspace {
             WorkspaceCommand::MoveTabToNextPane => self.move_active_tab_to_adjacent_stack(1, cx),
             WorkspaceCommand::TogglePaneZoom => {
                 self.pane_zoomed = !self.pane_zoomed;
+                self.mark_structure_changed();
                 cx.notify();
             }
             WorkspaceCommand::ToggleNavigator => {
@@ -3091,11 +3099,8 @@ impl TerminalWorkspace {
             }
         };
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1120.0), px(720.0)),
-                cx,
-            ))),
+            window_min_size: Some(size(px(320.), px(240.))),
+            window_bounds: Some(initial_window_bounds(1120., 720., cx)),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("Muxt".into()),
                 appears_transparent: cfg!(target_os = "windows"),
@@ -3186,11 +3191,8 @@ impl TerminalWorkspace {
         });
         let window_title = format!("{title} — Muxt");
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1120.0), px(720.0)),
-                cx,
-            ))),
+            window_min_size: Some(size(px(320.), px(240.))),
+            window_bounds: Some(initial_window_bounds(1120., 720., cx)),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some(window_title.into()),
                 appears_transparent: cfg!(target_os = "windows"),
@@ -3699,6 +3701,7 @@ impl TerminalWorkspace {
     fn show_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toolbar_menu = None;
         self.search_open = true;
+        self.invalidate_search_for_changed_pane(cx);
         cx.notify();
         cx.on_next_frame(window, |this, window, cx| {
             if this.search_open {
@@ -3781,6 +3784,7 @@ impl TerminalWorkspace {
             return;
         };
         self.search_pending = true;
+        self.search_deadline = None;
         self.search_pane_id = pane_id.clone();
         let query = self.search_query.clone();
         let options = self.search_options;
@@ -3806,6 +3810,14 @@ impl TerminalWorkspace {
                     || this.search_query != cache.query
                     || this.search_options != cache.options
                 {
+                    return;
+                }
+                // A resize can reflow every row while the worker is searching.
+                // Keep pending navigation, but never select stale coordinates.
+                if this.active_pane().is_some_and(|pane| {
+                    pane.model.borrow().search_reset_sequence() != cache.reset_sequence
+                }) {
+                    this.refresh_search_matches(cx);
                     return;
                 }
                 this.search_pending = false;
@@ -3838,7 +3850,6 @@ impl TerminalWorkspace {
                 if this.active_pane().is_some_and(|pane| {
                     let model = pane.model.borrow();
                     model.history_len() != this.search_cache.indexed_rows
-                        || model.search_reset_sequence() != this.search_cache.reset_sequence
                         || model.history_origin() != this.search_cache.history_origin
                 }) {
                     this.search_deadline = Some(Instant::now() + Duration::from_millis(150));
@@ -3957,7 +3968,6 @@ impl TerminalWorkspace {
         }
         let count = self.search_matches.len();
         if count == 0 {
-            self.status = SharedString::from("No terminal search matches");
             cx.notify();
             return;
         }
@@ -3970,29 +3980,19 @@ impl TerminalWorkspace {
     }
 
     fn reveal_current_search_match(&mut self, cx: &mut Context<Self>) {
-        if self.search_pending {
+        if !self.search_open || self.search_pending {
             return;
         }
         let Some(search_match) = self.search_matches.get(self.search_index).copied() else {
-            if !self.search_query.is_empty() {
-                self.status = SharedString::from("No terminal search matches");
-                cx.notify();
-            }
             return;
         };
-        let match_number = self.search_index + 1;
-        let match_count = self.search_matches.len();
-        if let Some(pane) = self
-            .panes
-            .iter_mut()
-            .find(|pane| pane.id == self.active_pane_id)
+        // Selection-only matches are already in view. Selecting a match would
+        // narrow the search scope on the next edit.
+        if !self.search_options.selection_only
+            && let Some(pane) = self.active_pane()
         {
             pane.model.borrow_mut().reveal_search_match(search_match);
         }
-        self.status = SharedString::from(format!(
-            "Search match {match_number} of {match_count}: {}",
-            self.search_query
-        ));
         cx.notify();
     }
 
@@ -5555,6 +5555,14 @@ impl TerminalWorkspace {
             cx.notify();
         }
         if resized {
+            if self.search_open
+                && self.active_pane_id == payload.pane_id
+                && !self.search_query.is_empty()
+                && !self.search_pending
+            {
+                self.search_matches.clear();
+                self.search_deadline = Some(Instant::now() + Duration::from_millis(150));
+            }
             self.mark_structure_changed();
         }
     }
@@ -5709,7 +5717,7 @@ impl Render for TerminalWorkspace {
         let terminal_font_size = self.terminal_font_size;
         let blink_visible = self.settings.reduced_motion || self.blink_visible;
         let navigator = if self.navigator_visible {
-            self.render_sidebar(cx)
+            self.render_sidebar(window, cx)
         } else {
             div().into_any_element()
         };
@@ -5751,7 +5759,6 @@ impl Render for TerminalWorkspace {
                 terminal_font_size,
                 blink_visible,
                 &self.active_pane_id,
-                self.pane_zoomed,
                 context_menu_router,
                 &theme,
             )
@@ -5836,6 +5843,7 @@ impl Render for TerminalWorkspace {
                 let root = root.child(self.render_application_menubar(window, cx));
                 root
             })
+            .child(self.render_header(window, cx))
             .child(
                 div().flex().flex_1().min_h_0().child(navigator).child(
                     div()
@@ -5843,7 +5851,6 @@ impl Render for TerminalWorkspace {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(self.render_header(window, cx))
                         .child(
                             div()
                                 .debug_selector(|| "workspace-terminal-area".to_string())
@@ -5876,7 +5883,7 @@ impl Render for TerminalWorkspace {
                         .flex()
                         .justify_center()
                         .items_start()
-                        .pt(px(96.0))
+                        .pt((window.viewport_size().height * 0.15).min(px(96.)))
                         .px_6()
                         .child(
                             div()
@@ -6001,13 +6008,29 @@ fn windows_caption_drag(title: Option<String>) -> impl IntoElement {
 impl TerminalWorkspace {
     fn render_toolbar_menu(
         &self,
+        compact_menubar: bool,
         trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(menu_kind) = self.toolbar_menu else {
             return div().into_any_element();
         };
+        #[cfg(not(windows))]
+        let _ = compact_menubar;
         let items = match menu_kind {
+            #[cfg(windows)]
+            ToolbarMenuKind::ApplicationList => application_menus(
+                self.command_availability(),
+                &self.settings,
+                &self.shell_profiles,
+                &self.ssh_profiles,
+            )
+            .into_iter()
+            .enumerate()
+            .map(|(index, menu)| {
+                GuicMenuItem::new(format!("bar:{index}"), format!("{} ›", menu.name))
+            })
+            .collect(),
             #[cfg(target_os = "windows")]
             ToolbarMenuKind::Application(index) => application_menus(
                 self.command_availability(),
@@ -6025,7 +6048,11 @@ impl TerminalWorkspace {
                     items.extend(in_window_menu_items(&submenu.items));
                     items
                 } else {
-                    in_window_menu_items(&menu.items)
+                    let mut items = in_window_menu_items(&menu.items);
+                    if compact_menubar {
+                        items.insert(0, GuicMenuItem::new("bar:back", "‹ All Menus"));
+                    }
+                    items
                 }
             })
             .unwrap_or_default(),
@@ -6055,11 +6082,33 @@ impl TerminalWorkspace {
             ],
             ToolbarMenuKind::More => vec![
                 GuicMenuItem::new(WorkspaceCommand::ShowPalette.id(), "Command Palette…"),
+                GuicMenuItem::new(
+                    WorkspaceCommand::ToggleNavigator.id(),
+                    if self.navigator_visible {
+                        "Hide Navigator"
+                    } else {
+                        "Show Navigator"
+                    },
+                ),
+                GuicMenuItem::new(WorkspaceCommand::OpenLocalFiles.id(), "File Explorer…"),
+                GuicMenuItem::new(WorkspaceCommand::QuickConnectSsh.id(), "Quick Connect SSH…"),
+                GuicMenuItem::new(
+                    WorkspaceCommand::QuickConnectSftp.id(),
+                    "Quick Connect SFTP…",
+                ),
+                GuicMenuItem::new(WorkspaceCommand::ShowSettings.id(), "Settings…"),
                 GuicMenuItem::separator(),
                 GuicMenuItem::new(WorkspaceCommand::DuplicateTab.id(), "Duplicate Tab"),
                 GuicMenuItem::new(WorkspaceCommand::RenameTab.id(), "Rename Tab…"),
                 GuicMenuItem::new(WorkspaceCommand::TogglePinTab.id(), "Pin or Unpin Tab"),
-                GuicMenuItem::new(WorkspaceCommand::TogglePaneZoom.id(), "Zoom Active Pane"),
+                GuicMenuItem::new(
+                    WorkspaceCommand::TogglePaneZoom.id(),
+                    if self.pane_zoomed {
+                        "Restore Pane Layout"
+                    } else {
+                        "Zoom Active Pane"
+                    },
+                ),
                 GuicMenuItem::separator(),
                 GuicMenuItem::new(WorkspaceCommand::RestartTerminal.id(), "Restart Terminal"),
                 GuicMenuItem::new(
@@ -6076,6 +6125,22 @@ impl TerminalWorkspace {
         };
         let workspace = cx.entity();
         let close_workspace = workspace.clone();
+        let availability = self.command_availability();
+        let items = items
+            .into_iter()
+            .map(|item| {
+                let Some(command) = WorkspaceCommand::from_id(item.id()) else {
+                    return item;
+                };
+                let disabled =
+                    !item.is_activatable() || !command_is_available(command, availability);
+                let mut item = item.disabled(disabled);
+                if let Some(keys) = self.settings.display_binding_for(command) {
+                    item = item.shortcut(keys);
+                }
+                item
+            })
+            .collect();
         let menu = GuicMenu::new(format!("toolbar-{menu_kind:?}-menu"))
             .items(items)
             .min_width(190.0)
@@ -6087,6 +6152,17 @@ impl TerminalWorkspace {
             }))
             .on_activate(cx.listener(|this, command_id: &SharedString, window, cx| {
                 #[cfg(target_os = "windows")]
+                if let Some(index) = command_id.strip_prefix("bar:") {
+                    this.toolbar_menu = Some(index.parse().map_or(
+                        ToolbarMenuKind::ApplicationList,
+                        ToolbarMenuKind::Application,
+                    ));
+                    this.application_submenu = None;
+                    this.toolbar_menu_active = None;
+                    cx.notify();
+                    return;
+                }
+                #[cfg(windows)]
                 if let Some(index) = command_id.strip_prefix("menu:") {
                     this.application_submenu = index.parse().ok();
                     this.toolbar_menu_active = None;
@@ -6138,7 +6214,37 @@ impl TerminalWorkspace {
                 .border_t_1()
                 .border_color(theme.border())
                 .bg(theme.background())
-                .child(Label::new(self.status.clone()))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    guic::icons::Icon::new(guic::icons::IconName::AlertTriangle)
+                        .size(15.)
+                        .color(theme.warning())
+                        .decorative(true),
+                )
+                .child(
+                    div()
+                        .id("status-message")
+                        .min_w_0()
+                        .flex_1()
+                        .max_h(px(72.))
+                        .overflow_y_scroll()
+                        .child(Label::new(self.status.clone())),
+                )
+                .child(
+                    Button::new("×")
+                        .id("status-dismiss")
+                        .accessible_label("Dismiss message")
+                        .ghost()
+                        .size(ComponentSize::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.status = SharedString::default();
+                            this.focus_active_terminal_next_frame(window, cx);
+                            cx.notify();
+                        }))
+                        .tooltip("Dismiss message"),
+                )
                 .into_any_element()
         } else {
             div()
@@ -6148,6 +6254,8 @@ impl TerminalWorkspace {
                 .right(px(12.0))
                 .bottom(px(12.0))
                 .max_w(px(420.0))
+                .max_h(px(96.))
+                .overflow_y_scroll()
                 .px_3()
                 .py_2()
                 .rounded(px(theme.radius.md))
@@ -6159,65 +6267,144 @@ impl TerminalWorkspace {
         }
     }
 
-    fn render_search(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if !self.search_open {
-            return div().into_any_element();
-        }
+    fn render_search(
+        &self,
+        window: &Window,
+        trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = guic::tokens::Theme::global(cx);
+        let pending = self.search_pending || self.search_deadline.is_some();
         let result = if self.search_query.is_empty() {
             "Enter a search term".to_string()
-        } else if self.search_pending || self.search_deadline.is_some() {
+        } else if pending {
             "Searching…".to_string()
         } else if let Some(error) = &self.search_error {
-            error.to_string()
+            // Regex diagnostics can include the entire query and a multi-line caret diagram.
+            format!(
+                "Invalid pattern · {}",
+                error
+                    .lines()
+                    .last()
+                    .unwrap_or_default()
+                    .trim_start_matches("error: ")
+            )
         } else if self.search_matches.is_empty() {
             "No matches".to_string()
         } else {
             format!("{} / {}", self.search_index + 1, self.search_matches.len())
         };
-        let case_button = if self.search_options.case_sensitive {
-            Button::new("Aa").primary()
-        } else {
-            Button::new("Aa").secondary()
+        let can_navigate = pending || !self.search_matches.is_empty();
+        let navigation = |id, glyph, label, hint, direction| {
+            Button::new(glyph)
+                .id(id)
+                .accessible_label(label)
+                .ghost()
+                .size(ComponentSize::Small)
+                .disabled(!can_navigate)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.move_search(direction, cx);
+                    this.show_search(window, cx);
+                }))
+                .tooltip(hint)
+                .id(format!("{id}-hint"))
         };
-        let word_button = if self.search_options.whole_word {
-            Button::new("Word").primary()
-        } else {
-            Button::new("Word").secondary()
-        };
-        let regex_button = if self.search_options.regex {
-            Button::new(".*").primary()
-        } else {
-            Button::new(".*").secondary()
-        };
-        let selection_button = if self.search_options.selection_only {
-            Button::new("Sel").primary()
-        } else {
-            Button::new("Sel").secondary()
-        };
-        let output_button = if self.search_options.command_output_only {
-            Button::new("Out").primary()
-        } else {
-            Button::new("Out").secondary()
-        };
+        let mut filters = div().flex().flex_wrap().items_center().gap_1();
+        let options = self.search_options;
+        for (command, text, label, enabled) in [
+            (
+                WorkspaceCommand::ToggleSearchCaseSensitive,
+                "Aa",
+                "Match case",
+                options.case_sensitive,
+            ),
+            (
+                WorkspaceCommand::ToggleSearchWholeWord,
+                "Word",
+                "Match whole words",
+                options.whole_word,
+            ),
+            (
+                WorkspaceCommand::ToggleSearchRegex,
+                ".*",
+                "Use regular expressions",
+                options.regex,
+            ),
+            (
+                WorkspaceCommand::ToggleSearchSelectionOnly,
+                "Selection",
+                "Search selected text only",
+                options.selection_only,
+            ),
+            (
+                WorkspaceCommand::ToggleSearchCommandOutput,
+                "Output",
+                "Search command output only",
+                options.command_output_only,
+            ),
+        ] {
+            let button = Button::new(text)
+                .id(command.id())
+                .size(ComponentSize::Small);
+            let button = if enabled {
+                button.primary()
+            } else {
+                button.ghost()
+            };
+            filters = filters.child(
+                button
+                    .accessible_label(format!("{label}, {}", on_off(enabled)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.execute_command(command.id(), window, cx);
+                        this.show_search(window, cx);
+                    }))
+                    .tooltip(label)
+                    .id(format!("{}-hint", command.id())),
+            );
+        }
+        let count = div()
+            .id("terminal-search-result-count")
+            .debug_selector(|| "terminal-search-result-count".into())
+            .accessibility(AccessibilityProps::new(Role::Status).label(result.clone()))
+            .flex_1()
+            .min_w(px(110.0))
+            .when(self.search_error.is_some() && !pending, |count| {
+                count.flex_basis(relative(1.0))
+            })
+            .truncate()
+            .text_right()
+            .text_color(if self.search_error.is_some() && !pending {
+                theme.danger()
+            } else {
+                theme.muted_foreground()
+            })
+            .child(result);
         div()
             .text_size(px(theme.typography.text_sm))
             .id("terminal-search-surface")
             .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                this.search_open = false;
-                // Restore focus during capture so the clicked control can take it next.
-                this.focus_active_terminal_if_unobstructed(window, cx);
-                cx.notify();
-            }))
+            .on_mouse_down_out(cx.listener(
+                move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if trigger
+                        .get()
+                        .is_some_and(|bounds| bounds.contains(&event.position))
+                    {
+                        return;
+                    }
+                    this.search_open = false;
+                    // Restore focus during capture so the clicked control can take it next.
+                    this.focus_active_terminal_if_unobstructed(window, cx);
+                    cx.notify();
+                },
+            ))
             .debug_selector(|| "terminal-search-surface".to_string())
             .w((window.viewport_size().width - px(16.0)).min(px(520.0)))
-            .px_2()
-            .py_1()
-            .rounded(px(theme.radius.sm))
+            .p_2()
+            .rounded(px(theme.radius.md))
             .border_1()
             .border_color(theme.border())
-            .bg(theme.background().opacity(0.98))
+            .bg(theme.background())
+            .shadow_md()
             .flex()
             .flex_col()
             .gap_1()
@@ -6226,173 +6413,88 @@ impl TerminalWorkspace {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                let key = &event.keystroke;
+                                if key.key == "enter"
+                                    && (key.modifiers == gpui::Modifiers::none()
+                                        || key.modifiers == gpui::Modifiers::shift())
+                                    && !this.search_input.read(cx).is_composing()
+                                {
+                                    this.move_search(if key.modifiers.shift { -1 } else { 1 }, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(self.search_input.clone()),
+                    )
+                    .child(navigation(
+                        "terminal-search-previous",
+                        "↑",
+                        "Previous match",
+                        "Previous match (Shift+Enter)",
+                        -1,
+                    ))
+                    .child(navigation(
+                        "terminal-search-next",
+                        "↓",
+                        "Next match",
+                        "Next match (Enter)",
+                        1,
+                    ))
                     .child(
                         Button::new("×")
                             .id("terminal-search-close")
                             .accessible_label("Close search")
-                            .secondary()
+                            .ghost()
                             .size(ComponentSize::Small)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.search_open = false;
                                 this.focus_active_terminal_next_frame(window, cx);
                                 cx.notify();
                             }))
-                            .tooltip("Close search"),
+                            .tooltip("Close search (Esc)"),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        case_button
-                            .accessible_label("Match case")
-                            .size(ComponentSize::Small)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(InvokeCommand {
-                                        command: WorkspaceCommand::ToggleSearchCaseSensitive
-                                            .id()
-                                            .into(),
-                                    }),
-                                    cx,
-                                );
-                            })
-                            .tooltip("Match case"),
-                    )
-                    .child(
-                        word_button
-                            .accessible_label("Match whole words")
-                            .size(ComponentSize::Small)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(InvokeCommand {
-                                        command: WorkspaceCommand::ToggleSearchWholeWord
-                                            .id()
-                                            .into(),
-                                    }),
-                                    cx,
-                                );
-                            })
-                            .tooltip("Match whole words"),
-                    )
-                    .child(
-                        regex_button
-                            .accessible_label("Use regular expressions")
-                            .size(ComponentSize::Small)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(InvokeCommand {
-                                        command: WorkspaceCommand::ToggleSearchRegex.id().into(),
-                                    }),
-                                    cx,
-                                );
-                            })
-                            .tooltip("Use regular expressions"),
-                    )
-                    .child(
-                        selection_button
-                            .accessible_label("Search selected text only")
-                            .size(ComponentSize::Small)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(InvokeCommand {
-                                        command: WorkspaceCommand::ToggleSearchSelectionOnly
-                                            .id()
-                                            .into(),
-                                    }),
-                                    cx,
-                                );
-                            })
-                            .tooltip("Search selected text only"),
-                    )
-                    .child(
-                        output_button
-                            .accessible_label("Search command output only")
-                            .size(ComponentSize::Small)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(InvokeCommand {
-                                        command: WorkspaceCommand::ToggleSearchCommandOutput
-                                            .id()
-                                            .into(),
-                                    }),
-                                    cx,
-                                );
-                            })
-                            .tooltip("Search command output only"),
-                    )
-                    .child(
-                        div()
-                            .id("terminal-search-result-count")
-                            .accessibility(
-                                AccessibilityProps::new(Role::Status).label(result.clone()),
-                            )
-                            .child(Label::new(result).muted(true)),
-                    )
-                    .child(
-                        Button::new("↑")
-                            .id("terminal-search-previous")
-                            .accessible_label("Previous match")
-                            .secondary()
-                            .size(ComponentSize::Small)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(InvokeCommand {
-                                        command: WorkspaceCommand::SearchPrevious.id().into(),
-                                    }),
-                                    cx,
-                                );
-                            })
-                            .tooltip("Previous match"),
-                    )
-                    .child(
-                        Button::new("↓")
-                            .id("terminal-search-next")
-                            .accessible_label("Next match")
-                            .secondary()
-                            .size(ComponentSize::Small)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(InvokeCommand {
-                                        command: WorkspaceCommand::SearchNext.id().into(),
-                                    }),
-                                    cx,
-                                );
-                            })
-                            .tooltip("Next match"),
-                    ),
-            )
+            .child(filters.child(count))
             .into_any_element()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = guic::tokens::Theme::global(cx);
+        let (arrow, id, label) = if self.navigator_collapsed {
+            ("›", "navigator-expand", "Expand navigator")
+        } else {
+            ("‹", "navigator-collapse", "Collapse navigator")
+        };
+        let toggle = div()
+            .w(px(toolbar::ICON_BUTTON_WIDTH))
+            .flex_shrink_0()
+            .child(
+                Button::new(arrow)
+                    .id(id)
+                    .accessible_label(label)
+                    .secondary()
+                    .size(ComponentSize::Small)
+                    .full_width(true)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigator_collapsed = !this.navigator_collapsed;
+                        this.mark_structure_changed();
+                        cx.notify();
+                    })),
+            );
         if self.navigator_collapsed {
             return div()
                 .id("session-navigator-collapsed")
-                .w(px(36.0))
+                .flex_shrink_0()
                 .h_full()
                 .border_r_1()
                 .border_color(theme.border())
-                .flex()
-                .justify_center()
+                .px_2()
                 .pt_2()
-                .child(
-                    Button::new("›")
-                        .id("navigator-expand")
-                        .accessible_label("Expand navigator")
-                        .secondary()
-                        .size(ComponentSize::Small)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.navigator_collapsed = false;
-                            this.mark_structure_changed();
-                            cx.notify();
-                        })),
-                )
+                .child(toggle)
                 .into_any_element();
         }
         let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
@@ -6403,8 +6505,11 @@ impl TerminalWorkspace {
         )
         .absolute()
         .inset_0();
-        let width = self.navigator_width;
-        let filter = self.navigator_query.trim().to_ascii_lowercase();
+        // Temporarily constrain the sidebar without overwriting the user's preferred width.
+        let width = px(f32::from(self.navigator_width))
+            .min((window.viewport_size().width - px(160.)).max(px(160.)));
+        let filter = self.navigator_query.trim().to_lowercase();
+        let mut has_results = false;
         let mut sessions = div()
             .id("session-navigator-tree")
             .accessibility(AccessibilityProps::new(Role::Tree).label("Terminal sessions"))
@@ -6420,11 +6525,12 @@ impl TerminalWorkspace {
             workspaces.sort_by_key(|workspace| std::cmp::Reverse(workspace.last_opened_ms));
             for workspace in workspaces {
                 if !filter.is_empty()
-                    && !workspace.label.to_ascii_lowercase().contains(&filter)
-                    && !workspace.id.to_ascii_lowercase().contains(&filter)
+                    && !workspace.label.to_lowercase().contains(&filter)
+                    && !workspace.id.to_lowercase().contains(&filter)
                 {
                     continue;
                 }
+                has_results = true;
                 let id = workspace.id.clone();
                 let active = self
                     .active_named_workspace()
@@ -6494,12 +6600,13 @@ impl TerminalWorkspace {
             };
             let accessible_status = pane_status_label(&pane.lifecycle, pane.status);
             if !filter.is_empty()
-                && !title.to_ascii_lowercase().contains(&filter)
-                && !pane.shell.to_ascii_lowercase().contains(&filter)
-                && !accessible_status.to_ascii_lowercase().contains(&filter)
+                && !title.to_lowercase().contains(&filter)
+                && !pane.shell.to_lowercase().contains(&filter)
+                && !accessible_status.to_lowercase().contains(&filter)
             {
                 continue;
             }
+            has_results = true;
             let drag_pane_id = pane_id.clone();
             let drop_pane_id = pane_id.clone();
             sessions = sessions.child(
@@ -6584,8 +6691,20 @@ impl TerminalWorkspace {
                     })),
             );
         }
+        if !has_results && !filter.is_empty() {
+            sessions = div()
+                .id("navigator-empty")
+                .debug_selector(|| "navigator-empty".into())
+                .accessibility(
+                    AccessibilityProps::new(Role::Status)
+                        .label("No matching sessions or workspaces"),
+                )
+                .px_2()
+                .py_1()
+                .child(Label::new("No matches").muted(true));
+        }
         let sidebar = div()
-            .w(px(f32::from(width)))
+            .w(width)
             .h_full()
             .px_2()
             .py_2()
@@ -6595,32 +6714,22 @@ impl TerminalWorkspace {
             .gap_2()
             .child(
                 div()
-                    .h(px(24.0))
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .text_size(px(theme.typography.text_sm))
                     .text_color(theme.muted_foreground())
-                    .child(div().flex_1().child("Navigator"))
-                    .child(
-                        Button::new("‹")
-                            .id("navigator-collapse")
-                            .accessible_label("Collapse navigator")
-                            .secondary()
-                            .size(ComponentSize::Small)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigator_collapsed = true;
-                                this.mark_structure_changed();
-                                cx.notify();
-                            })),
-                    ),
+                    .child(toggle)
+                    .child("Navigator"),
             )
             .child(self.navigator_input.clone())
             .child(sessions);
         div()
             .id("session-navigator")
+            .debug_selector(|| "session-navigator".into())
             .relative()
-            .w(px(f32::from(width) + 5.0))
+            .w(width + px(5.))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -6680,16 +6789,28 @@ impl TerminalWorkspace {
             .text_color(theme.foreground())
             .border_b_1()
             .border_color(theme.border());
-        for (index, menu) in application_menus(
-            self.command_availability(),
-            &self.settings,
-            &self.shell_profiles,
-            &self.ssh_profiles,
-        )
-        .into_iter()
-        .enumerate()
-        {
-            let kind = ToolbarMenuKind::Application(index);
+        // Keep the native caption controls and a drag region reachable on narrow screens.
+        let compact = window.viewport_size().width < px(680.)
+            || self.toolbar_menu == Some(ToolbarMenuKind::ApplicationList);
+        let menus = if compact {
+            let kind = match self.toolbar_menu {
+                Some(kind @ ToolbarMenuKind::Application(_)) => kind,
+                _ => ToolbarMenuKind::ApplicationList,
+            };
+            vec![(kind, SharedString::from("Menu"))]
+        } else {
+            application_menus(
+                self.command_availability(),
+                &self.settings,
+                &self.shell_profiles,
+                &self.ssh_profiles,
+            )
+            .into_iter()
+            .enumerate()
+            .map(|(index, menu)| (ToolbarMenuKind::Application(index), menu.name))
+            .collect()
+        };
+        for (index, (kind, name)) in menus.into_iter().enumerate() {
             let open = self.toolbar_menu == Some(kind);
             let hover = theme.secondary();
             let label = div()
@@ -6697,7 +6818,7 @@ impl TerminalWorkspace {
                 .debug_selector(move || format!("guic-button-application-menu-{index}"))
                 .accessibility(
                     AccessibilityProps::new(Role::Button)
-                        .label(menu.name.clone())
+                        .label(name.clone())
                         .expanded(open),
                 )
                 .h(px(31.0))
@@ -6708,12 +6829,12 @@ impl TerminalWorkspace {
                 .bg(if open { hover } else { theme.background() })
                 .hover(move |style| style.bg(hover))
                 .tab_index(0)
-                .child(menu.name)
+                .child(name)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.toggle_toolbar_menu(kind, window, cx);
                 }));
             let bounds = Rc::new(Cell::new(None));
-            let content = open.then(|| self.render_toolbar_menu(bounds.clone(), cx));
+            let content = open.then(|| self.render_toolbar_menu(compact, bounds.clone(), cx));
             bar = bar.child(toolbar_popover(label, content, bounds, false));
         }
         bar = bar.child(windows_caption_drag(
@@ -6793,68 +6914,6 @@ impl TerminalWorkspace {
         bar.into_any_element()
     }
 
-    fn toolbar_menu_button(
-        &self,
-        id: impl Into<SharedString>,
-        label: impl Into<SharedString>,
-        accessible_label: impl Into<SharedString>,
-        menu: ToolbarMenuKind,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = guic::tokens::Theme::global(cx);
-        let metrics = ComponentSize::Small.control_metrics(theme);
-        let background = theme.background();
-        let ring = theme.ring();
-        let id = id.into();
-        let label = label.into();
-        let accessible_label = accessible_label.into();
-        let selector = format!("guic-button-{id}");
-        let button = div()
-            .id(id.clone())
-            .debug_selector(move || selector.clone())
-            .accessibility(
-                AccessibilityProps::new(Role::Button)
-                    .label(accessible_label.clone())
-                    .expanded(self.toolbar_menu == Some(menu)),
-            )
-            .h(metrics.height)
-            .px(metrics.horizontal_padding)
-            .rounded(px(theme.radius.md))
-            .border_1()
-            .border_color(theme.border())
-            .bg(background)
-            .text_color(theme.foreground())
-            .text_size(metrics.font_size)
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(4.0))
-            .tab_index(0)
-            .cursor_pointer()
-            .focus_visible(move |style| style.border_color(ring))
-            .hover(move |style| style.bg(background.opacity(0.92)))
-            .child(label)
-            .child(
-                guic::icons::Icon::new(guic::icons::IconName::ChevronDown)
-                    .size(12.0)
-                    .color(theme.foreground())
-                    .decorative(true),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_toolbar_menu(menu, window, cx);
-            }));
-        let trigger_bounds = Rc::new(Cell::new(None));
-        let content = (self.toolbar_menu == Some(menu))
-            .then(|| self.render_toolbar_menu(trigger_bounds.clone(), cx));
-        toolbar_popover(
-            guic::prelude::Tooltip::new(button, accessible_label).id(format!("{id}-tooltip")),
-            content,
-            trigger_bounds,
-            menu == ToolbarMenuKind::More,
-        )
-    }
-
     fn render_header_with_chrome(
         &self,
         client_titlebar: bool,
@@ -6911,48 +6970,26 @@ impl TerminalWorkspace {
             .border_color(theme.border())
             .flex()
             .items_center()
-            .gap_1()
-            .child(title_region)
-            .child(self.toolbar_menu_button(
-                "toolbar-new-terminal",
-                "+",
-                "New terminal with profile",
-                ToolbarMenuKind::NewTerminal,
-                cx,
-            ))
-            .child(self.toolbar_menu_button(
-                "toolbar-split",
-                "Split",
-                "Split terminal",
-                ToolbarMenuKind::Split,
-                cx,
-            ))
-            .child(toolbar_popover(
-                Button::new("Find")
-                    .id("toolbar-find")
-                    .accessible_label("Search terminal history")
-                    .secondary()
-                    .size(ComponentSize::Small)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(
-                            Box::new(InvokeCommand {
-                                command: WorkspaceCommand::Search.id().into(),
-                            }),
-                            cx,
-                        );
-                    })
-                    .tooltip("Search terminal history"),
-                self.search_open.then(|| self.render_search(window, cx)),
-                Rc::new(Cell::new(None)),
-                true,
-            ))
-            .child(self.toolbar_menu_button(
-                "toolbar-more",
-                "More",
-                "More terminal actions",
-                ToolbarMenuKind::More,
-                cx,
-            ));
+            .flex_shrink_0()
+            .gap(px(2.0));
+        let available =
+            window.viewport_size().width - if client_titlebar { px(144.) } else { px(0.) };
+        let compact = available < px(if self.pane_zoomed { 520. } else { 420. });
+        let divider = theme.border();
+        if available >= px(600.) {
+            header = header
+                .child(self.toolbar_control(Tool::Navigator, true, window, cx))
+                .child(self.toolbar_control(Tool::Files, true, window, cx))
+                .child(div().mx_1().w(px(1.)).h(px(16.)).bg(divider))
+                .child(self.toolbar_control(Tool::Commands, available < px(800.), window, cx));
+        }
+        header = header.child(title_region);
+        if self.pane_zoomed {
+            header = header.child(self.toolbar_control(Tool::Restore, compact, window, cx));
+        }
+        for tool in [Tool::New, Tool::Split, Tool::Find, Tool::More] {
+            header = header.child(self.toolbar_control(tool, compact, window, cx));
+        }
         if client_titlebar {
             if controls.minimize && window.is_minimizable() {
                 header = header.child(
@@ -8452,7 +8489,6 @@ fn render_compact_dock_node(
     font_size: u16,
     blink_visible: bool,
     active_pane_id: &SharedString,
-    pane_zoomed: bool,
     context_menu_router: ContextMenuRouter,
     theme: &guic::tokens::Theme,
 ) -> AnyElement {
@@ -8467,7 +8503,6 @@ fn render_compact_dock_node(
         font_size,
         blink_visible,
         active_pane_id,
-        pane_zoomed,
         context_menu_router,
         theme,
         Vec::new(),
@@ -8486,7 +8521,6 @@ fn render_compact_dock_node_at_path(
     font_size: u16,
     blink_visible: bool,
     active_pane_id: &SharedString,
-    pane_zoomed: bool,
     context_menu_router: ContextMenuRouter,
     theme: &guic::tokens::Theme,
     path: Vec<bool>,
@@ -8502,7 +8536,6 @@ fn render_compact_dock_node_at_path(
             font_size,
             blink_visible,
             active_pane_id,
-            pane_zoomed,
             context_menu_router,
             theme,
         ),
@@ -8538,7 +8571,6 @@ fn render_compact_dock_node_at_path(
                 font_size,
                 blink_visible,
                 active_pane_id,
-                pane_zoomed,
                 context_menu_router.clone(),
                 theme,
                 first_path,
@@ -8554,7 +8586,6 @@ fn render_compact_dock_node_at_path(
                 font_size,
                 blink_visible,
                 active_pane_id,
-                pane_zoomed,
                 context_menu_router,
                 theme,
                 second_path,
@@ -8835,6 +8866,53 @@ fn normalize_legacy_split_ratios(layout: DockLayout) -> DockLayout {
     normalized
 }
 
+#[derive(gpui::IntoElement)]
+struct TabStrip {
+    strip: gpui::Stateful<gpui::Div>,
+    active: usize,
+    tab_id: SharedString,
+}
+
+impl gpui::RenderOnce for TabStrip {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Scope scrolling to the stack. A terminal repaint must not snap back
+        // while the user is scrolling through the other tabs.
+        let state = window.use_state(cx, |_, _| (gpui::ScrollHandle::new(), None));
+        let scroll = state.read(cx).0.clone();
+        let strip = self.strip.track_scroll(&scroll);
+        div()
+            .on_children_prepainted(move |_, window, cx| {
+                let Some(tab) = scroll.bounds_for_item(self.active) else {
+                    return;
+                };
+                let viewport = scroll.bounds();
+                let geometry = (
+                    self.tab_id.clone(),
+                    tab.left() - viewport.left(),
+                    tab.size.width,
+                    viewport.size.width,
+                );
+                state.update(cx, |(_, last), _| {
+                    if last.as_ref() == Some(&geometry) {
+                        return;
+                    }
+                    *last = Some(geometry);
+                    let offset = scroll.offset().x;
+                    if tab.left() + offset < viewport.left()
+                        || tab.right() + offset > viewport.right()
+                    {
+                        scroll.scroll_to_item(self.active);
+                        window.request_animation_frame();
+                    }
+                });
+            })
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .child(strip)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_compact_tab_stack(
     tabs: &DockTabs,
@@ -8846,7 +8924,6 @@ fn render_compact_tab_stack(
     font_size: u16,
     blink_visible: bool,
     active_pane_id: &SharedString,
-    pane_zoomed: bool,
     context_menu_router: ContextMenuRouter,
     theme: &guic::tokens::Theme,
 ) -> AnyElement {
@@ -8861,7 +8938,7 @@ fn render_compact_tab_stack(
             .w_full()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(2.0))
             .px_1()
             .border_b_1()
             .border_color(theme.border())
@@ -8891,6 +8968,9 @@ fn render_compact_tab_stack(
             if pane.is_some_and(|pane| pane.visual_attention) {
                 status_label.push_str(", bell attention");
             }
+            if tab.is_pinned() {
+                status_label.push_str(", pinned");
+            }
             let stack_id = tabs.id().clone();
             let tab_id = tab.id().clone();
             let select = DockTabSelection::new(stack_id.clone(), tab_id.clone());
@@ -8908,19 +8988,37 @@ fn render_compact_tab_stack(
             };
             let mut chip = div()
                 .id(format!("compact-tab-{}-{}", tabs.id(), tab.id()))
-                .h(px(32.0))
+                .h(px(31.0))
+                .max_w_full()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap_1()
-                .pl_2()
-                .pr_1()
+                .pl(px(10.0))
+                .pr(if can_close && !tab.is_pinned() {
+                    px(2.0)
+                } else {
+                    px(10.0)
+                })
+                .text_color(if selected {
+                    theme.foreground()
+                } else {
+                    theme.muted_foreground()
+                })
+                .when(selected, |chip| chip.font_weight(gpui::FontWeight::MEDIUM))
+                .when(!selected, |chip| {
+                    chip.hover(|style| {
+                        style
+                            .bg(theme.secondary().opacity(0.4))
+                            .text_color(theme.foreground())
+                    })
+                })
                 .bg(if selected {
                     theme.background()
                 } else {
                     theme.muted()
                 })
-                .border_b_1()
+                .border_b_2()
                 .border_color(if globally_active {
                     pane.and_then(|pane| pane.profile_color).map_or_else(
                         || theme.primary(),
@@ -8936,19 +9034,30 @@ fn render_compact_tab_stack(
                 .accessibility(
                     AccessibilityProps::new(Role::Tab)
                         .label(format!(
-                            "{}, {status_label}{}{}{}",
+                            "{}, {status_label}{}{}",
                             display_title,
                             if remote { ", remote" } else { "" },
                             if elevated { ", elevated" } else { "" },
-                            if globally_active && pane_zoomed {
-                                ", zoomed"
-                            } else {
-                                ""
-                            }
                         ))
                         .selected(selected),
                 )
-                .child(display_title.clone())
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(180.0))
+                        .truncate()
+                        .text_ellipsis_middle()
+                        .child(display_title.clone()),
+                )
+                .when(tab.is_pinned(), |chip| {
+                    chip.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .text_color(theme.muted_foreground())
+                            .child("Pinned"),
+                    )
+                })
                 .on_click(move |_, window, cx| {
                     select_router(&DockCommand::SelectTab(select.clone()), window, cx);
                 })
@@ -8993,14 +9102,6 @@ fn render_compact_tab_stack(
                         .child("◉"),
                 );
             }
-            if globally_active && pane_zoomed {
-                chip = chip.child(
-                    div()
-                        .text_color(theme.muted_foreground())
-                        .text_size(px(10.0))
-                        .child("⤢"),
-                );
-            }
             if can_close && !tab.is_pinned() {
                 let close_router = command_router.clone();
                 let close = DockTabSelection::new(stack_id, tab_id);
@@ -9012,8 +9113,10 @@ fn render_compact_tab_stack(
                             let tab_id = tab.id().clone();
                             move || format!("compact-tab-close-{stack_id}-{tab_id}")
                         })
-                        .w(px(32.0))
-                        .h(px(32.0))
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .flex_shrink_0()
+                        .rounded(px(theme.radius.md))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -9027,17 +9130,13 @@ fn render_compact_tab_stack(
                             AccessibilityProps::new(Role::Button)
                                 .label(format!("Close {display_title}")),
                         )
-                        .hover(|style: gpui::StyleRefinement| style.text_color(theme.foreground()))
+                        .hover(|style: gpui::StyleRefinement| {
+                            style.bg(theme.secondary()).text_color(theme.foreground())
+                        })
                         .child(
-                            div()
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .rounded(px(theme.radius.sm))
-                                .bg(theme.secondary().opacity(0.18))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child("×"),
+                            guic::icons::Icon::new(guic::icons::IconName::X)
+                                .size(12.0)
+                                .decorative(true),
                         )
                         .on_click(move |_, window, cx| {
                             close_router(&DockCommand::CloseTab(close.clone()), window, cx);
@@ -9084,7 +9183,14 @@ fn render_compact_tab_stack(
         .min_h_0()
         .flex()
         .flex_col()
-        .child(tab_strip)
+        .child(TabStrip {
+            strip: tab_strip,
+            active: active_index,
+            tab_id: tabs
+                .active()
+                .map(|tab| tab.id().clone())
+                .unwrap_or_default(),
+        })
         .child(div().flex_1().min_h_0().child(body));
     for zone in [
         DockDropZone::Center,
@@ -9476,9 +9582,9 @@ fn install_window_close_handler(
     cx: &mut App,
 ) {
     app.update(cx, |this, cx| {
-        this.window_snapshot = Some(window_snapshot(window.window_bounds()));
+        this.window_snapshot = Some(window_snapshot(window));
         cx.observe_window_bounds(window, |this, window, _| {
-            this.window_snapshot = Some(window_snapshot(window.window_bounds()));
+            this.window_snapshot = Some(window_snapshot(window));
             this.mark_structure_changed();
         })
         .detach();
@@ -9521,13 +9627,6 @@ fn pane_snapshot(pane: &TerminalPane) -> TerminalPaneSnapshot {
         lifecycle: pane_lifecycle_snapshot(pane.status),
         dirty: pane.status.dirty,
         busy: pane.status.busy,
-    }
-}
-
-fn lifecycle_snapshot_label(lifecycle: TerminalPaneLifecycleSnapshot) -> String {
-    match lifecycle {
-        TerminalPaneLifecycleSnapshot::Running => "running".to_string(),
-        TerminalPaneLifecycleSnapshot::Exited { code } => format!("exited ({code})"),
     }
 }
 
@@ -9861,6 +9960,12 @@ fn terminal_title(
 ) -> SharedString {
     if let Some(label) = windows_shell_label(shell, profiles) {
         return label;
+    }
+    if let Some(profile) = profiles.iter().find(|profile| profile.id() == shell) {
+        return match index {
+            None => profile.label().clone(),
+            Some(number) => format!("{} {number}", profile.label()).into(),
+        };
     }
     match index {
         None => "Default".into(),
@@ -10427,7 +10532,17 @@ fn unpinned_tab_selections_right(tabs: &DockTabs, active_pane_id: &str) -> Vec<D
         .collect()
 }
 
-fn window_snapshot(bounds: WindowBounds) -> WindowSnapshot {
+fn window_snapshot(window: &Window) -> WindowSnapshot {
+    let bounds = window.window_bounds();
+    // AppKit opens a content rect but reports a frame including the title bar.
+    // Saving the frame height would add another title bar on every restore.
+    #[cfg(target_os = "macos")]
+    let bounds = match bounds {
+        WindowBounds::Windowed(frame) => {
+            WindowBounds::Windowed(Bounds::new(frame.origin, window.viewport_size()))
+        }
+        other => other,
+    };
     let state = match bounds {
         WindowBounds::Windowed(_) => WindowSnapshotState::Windowed,
         WindowBounds::Maximized(_) => WindowSnapshotState::Maximized,
@@ -10441,6 +10556,24 @@ fn window_snapshot(bounds: WindowBounds) -> WindowSnapshot {
         height: f32::from(bounds.size.height).round().max(1.0) as u32,
         state,
     }
+}
+
+fn initial_window_bounds(width: f32, height: f32, cx: &App) -> WindowBounds {
+    let mut frame = Bounds::centered(None, size(px(width), px(height)), cx);
+    if let Some(display) = cx.primary_display() {
+        let visible = display.visible_bounds();
+        let margin = px(64.);
+        frame.size.width = frame
+            .size
+            .width
+            .min((visible.size.width - margin).max(px(320.)));
+        frame.size.height = frame
+            .size
+            .height
+            .min((visible.size.height - margin).max(px(240.)));
+        frame.origin = visible.center() - gpui::point(frame.size.width, frame.size.height) * 0.5;
+    }
+    WindowBounds::Windowed(frame)
 }
 
 fn window_bounds_from_snapshot(snapshot: WindowSnapshot, cx: &App) -> Option<WindowBounds> {
@@ -10609,9 +10742,10 @@ fn open_workspace_window(
         .and_then(|snapshot| snapshot.window)
         .and_then(|snapshot| window_bounds_from_snapshot(snapshot, cx));
     let options = WindowOptions {
-        window_bounds: Some(restored_window.unwrap_or_else(|| {
-            WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(760.)), cx))
-        })),
+        window_min_size: Some(size(px(320.), px(240.))),
+        window_bounds: Some(
+            restored_window.unwrap_or_else(|| initial_window_bounds(1280., 760., cx)),
+        ),
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("Muxt".into()),
             appears_transparent: cfg!(target_os = "windows"),
@@ -11632,6 +11766,8 @@ mod tests {
         ] {
             workspace.update(cx, |workspace, cx| {
                 let mut snapshot = workspace.snapshot();
+                snapshot.panes[0].dirty = true;
+                snapshot.panes[0].busy = true;
                 snapshot.panes[0].shell = shell.into();
                 workspace
                     .restore_snapshot(snapshot, cx)
@@ -11640,6 +11776,10 @@ mod tests {
                 assert!(pane.session.is_none());
                 assert!(matches!(pane.lifecycle, PaneLifecycle::Disconnected));
                 assert_eq!(pane.shell.as_ref(), shell);
+                assert!(!pane.status.busy && !pane.status.dirty);
+                let output = accessible_terminal_text(&pane.model.borrow());
+                assert!(output.contains("Restart Terminal"));
+                assert!(!output.contains("workspace metadata"));
                 assert!(command_is_available(
                     WorkspaceCommand::RestartTerminal,
                     workspace.command_availability()
@@ -12543,6 +12683,137 @@ mod tests {
     }
 
     #[gpui::test]
+    fn search_navigation_stays_in_the_field_and_preserves_terminal_space(cx: &mut TestAppContext) {
+        cx.update(guic::init);
+        let directory = tempfile::tempdir().expect("workspace");
+        let settings = AppSettings {
+            default_profile: "missing-test-shell".into(),
+            ..AppSettings::default()
+        };
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            TerminalWorkspace::new(settings, None, directory.path().join("workspace.json"), cx)
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.status = SharedString::default();
+                this.active_pane()
+                    .expect("pane")
+                    .model
+                    .borrow_mut()
+                    .write("qa-error qa-error qa-error");
+                this.show_search(window, cx);
+            });
+        });
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        let area = cx.debug_bounds("workspace-terminal-area").expect("area");
+        cx.simulate_input("qa-error");
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        workspace.update(cx, |this, _| {
+            assert_eq!(this.search_index, 2);
+            assert!(this.status.is_empty());
+        });
+        assert_eq!(cx.debug_bounds("workspace-terminal-area"), Some(area));
+        cx.simulate_keystrokes("enter");
+        workspace.update(cx, |this, _| assert_eq!(this.search_index, 0));
+        let next = cx
+            .debug_bounds("guic-button-terminal-search-next")
+            .expect("next");
+        cx.simulate_click(next.center(), Modifiers::none());
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.simulate_input("s");
+        workspace.update(cx, |this, _| {
+            assert_eq!(this.search_query, "qa-errors");
+        });
+        let selection = workspace.update(cx, |this, cx| {
+            let model = this.active_pane().expect("pane").model.clone();
+            model.borrow_mut().select_all();
+            this.search_options.selection_only = true;
+            this.update_search_query("qa-error", cx);
+            this.move_search(1, cx);
+            model.borrow().selection()
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |this, cx| {
+            assert_eq!(this.search_matches.len(), 3);
+            this.move_search(1, cx);
+            assert_eq!(
+                this.active_pane().expect("pane").model.borrow().selection(),
+                selection
+            );
+            this.search_options.selection_only = false;
+        });
+        cx.simulate_resize(size(px(320.), px(240.)));
+        workspace.update(cx, |this, cx| {
+            this.search_options.regex = true;
+            this.update_search_query(&format!("({}", "long".repeat(128)), cx);
+            this.refresh_search_matches(cx);
+        });
+        cx.run_until_parked();
+        let surface = cx.debug_bounds("terminal-search-surface").expect("search");
+        let result = cx
+            .debug_bounds("terminal-search-result-count")
+            .expect("invalid pattern");
+        assert!(
+            surface.left() >= px(0.) && surface.right() <= px(320.) && surface.bottom() <= px(240.),
+            "{surface:?}"
+        );
+        assert!(surface.contains(&result.origin) && surface.contains(&result.bottom_right()));
+        workspace.update(cx, |this, _| assert!(this.search_error.is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            let this = workspace.read(cx);
+            assert!(!this.search_open);
+            assert!(this.active_pane().expect("pane").focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn selected_tab_stays_reachable_after_overflow_and_resize(cx: &mut TestAppContext) {
+        cx.update(guic::init);
+        let directory = tempfile::tempdir().expect("workspace");
+        let settings = AppSettings {
+            default_profile: "missing-test-shell".into(),
+            ..AppSettings::default()
+        };
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            TerminalWorkspace::new(settings, None, directory.path().join("workspace.json"), cx)
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                for _ in 0..7 {
+                    this.add_terminal("missing-test-shell", window, cx);
+                }
+                this.panes.last_mut().expect("last tab").title = "Long title ".repeat(40).into();
+            });
+        });
+        for width in [800., 360.] {
+            cx.simulate_resize(size(px(width), px(360.)));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            let close = cx
+                .debug_bounds("compact-tab-close-main-terminal-8")
+                .expect("active close");
+            assert!(
+                close.left() >= px(0.) && close.right() <= px(width),
+                "{close:?}"
+            );
+        }
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.select_tab(&DockTabSelection::new("main", "terminal-1"), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        let first = cx
+            .debug_bounds("compact-tab-close-main-terminal-1")
+            .expect("first close");
+        assert!(first.left() >= px(0.) && first.right() <= px(360.));
+    }
+
+    #[gpui::test]
     fn pending_search_navigation_reveals_results_and_discards_old_queries(cx: &mut TestAppContext) {
         cx.update(guic::init);
         let root = tempfile::tempdir().expect("fixture");
@@ -12909,6 +13180,125 @@ mod tests {
     }
 
     #[gpui::test]
+    fn toolbar_restores_zoom_and_keeps_the_terminal_visible_on_small_screens(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(guic::init);
+        let directory = tempfile::tempdir().expect("workspace");
+        let settings = AppSettings {
+            navigator_width: MAX_NAVIGATOR_WIDTH,
+            default_profile: "missing-test-shell".into(),
+            ..Default::default()
+        };
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            TerminalWorkspace::new(settings, None, directory.path().join("workspace.json"), cx)
+        });
+        cx.simulate_resize(size(px(1024.), px(600.)));
+        let navigator = cx
+            .debug_bounds("guic-button-toolbar-navigator")
+            .expect("navigator");
+        cx.simulate_click(navigator.center(), Modifiers::none());
+        let original = cx.debug_bounds("session-navigator").expect("sidebar");
+        let collapse = cx
+            .debug_bounds("guic-button-navigator-collapse")
+            .expect("collapse navigator");
+        cx.simulate_click(collapse.center(), Modifiers::none());
+        let expand = cx
+            .debug_bounds("guic-button-navigator-expand")
+            .expect("expand navigator");
+        assert_eq!(expand.center().x, navigator.center().x);
+        assert_eq!(collapse.center(), expand.center());
+        cx.simulate_click(expand.center(), Modifiers::none());
+        assert_eq!(cx.debug_bounds("session-navigator"), Some(original));
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.navigator_query = "no matching session".into();
+                this.execute_command(WorkspaceCommand::TogglePaneZoom.id(), window, cx);
+            });
+        });
+        assert!(cx.debug_bounds("navigator-empty").is_some());
+        for width in [800., 600., 480., 320.] {
+            cx.simulate_resize(size(px(width), px(300.)));
+            let area = cx
+                .debug_bounds("workspace-terminal-area")
+                .expect("terminal");
+            assert!(
+                area.size.width >= px(150.) && area.right() <= px(width),
+                "{area:?}"
+            );
+            let mut right = px(0.);
+            for id in ["restore", "new-terminal", "split", "find", "more"] {
+                let button = cx
+                    .debug_bounds(&format!("guic-button-toolbar-{id}"))
+                    .expect("control");
+                assert!(
+                    button.left() >= right && button.right() <= px(width),
+                    "{id} at {width}: {button:?}"
+                );
+                right = button.right();
+            }
+        }
+        let restore = cx
+            .debug_bounds("guic-button-toolbar-restore")
+            .expect("restore");
+        cx.simulate_click(restore.center(), Modifiers::none());
+        assert!(cx.debug_bounds("guic-button-toolbar-restore").is_none());
+        cx.simulate_resize(size(px(1024.), px(600.)));
+        assert_eq!(cx.debug_bounds("session-navigator"), Some(original));
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.execute_command(WorkspaceCommand::TogglePaneZoom.id(), window, cx);
+                this.execute_command(WorkspaceCommand::SplitRight.id(), window, cx);
+                assert!(!this.pane_zoomed);
+                assert_eq!(this.panes.len(), 2);
+                this.status = "Settings could not be loaded".into();
+                this.autosave_deadline = Some(Instant::now());
+                assert!(this.autosave_if_due());
+                assert_eq!(this.status, "Settings could not be loaded");
+            });
+        });
+        let dismiss = cx
+            .debug_bounds("guic-button-status-dismiss")
+            .expect("dismiss");
+        cx.simulate_click(dismiss.center(), Modifiers::none());
+        workspace.update(cx, |this, _| assert!(this.status.is_empty()));
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn compact_windows_menus_keep_nested_commands_reachable(cx: &mut TestAppContext) {
+        cx.update(guic::init);
+        let directory = tempfile::tempdir().expect("workspace");
+        let settings = AppSettings {
+            default_profile: "missing-test-shell".into(),
+            ..Default::default()
+        };
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            TerminalWorkspace::new(settings, None, directory.path().join("workspace.json"), cx)
+        });
+        cx.simulate_resize(size(px(360.), px(440.)));
+        for id in [
+            "guic-button-application-menu-0",
+            "guic-menu-toolbar-ApplicationList-menu-item-1",
+            "guic-menu-toolbar-Application(1)-menu-item-2",
+            "guic-menu-toolbar-Application(1)-menu-item-0",
+            "guic-menu-toolbar-Application(1)-menu-item-0",
+            "guic-menu-toolbar-ApplicationList-menu-item-4",
+            "guic-menu-toolbar-Application(4)-menu-item-1",
+        ] {
+            let item = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert!(item.left() >= px(0.) && item.right() <= px(360.));
+            cx.simulate_click(item.center(), Modifiers::none());
+        }
+        workspace.update(cx, |this, _| {
+            assert!(this.toolbar_menu.is_none());
+            assert_eq!(this.panes.len(), 2);
+        });
+    }
+
+    #[gpui::test]
     fn toolbar_menu_accepts_mouse_and_keyboard_activation(cx: &mut TestAppContext) {
         cx.update(guic::init);
         let directory = tempfile::tempdir().expect("test workspace directory");
@@ -13120,7 +13510,7 @@ mod tests {
         let (workspace, cx) = cx.add_window_view(|_, cx| {
             TerminalWorkspace::new(settings, None, directory.path().join("workspace.json"), cx)
         });
-        for width in [800.0, 1024.0, 1280.0] {
+        for width in [320.0, 480.0, 800.0, 1024.0, 1280.0] {
             cx.simulate_resize(size(px(width), px(720.0)));
             let bar = cx
                 .debug_bounds("application-menubar")
@@ -13339,6 +13729,17 @@ mod tests {
             .expect("close control");
         assert!(title.size.width > px(0.0));
         assert!(title.right() <= close.left());
+        cx.simulate_resize(size(px(320.), px(300.)));
+        let title = cx
+            .debug_bounds("window-titlebar-drag")
+            .expect("narrow title");
+        let close = cx
+            .debug_bounds("guic-button-window-close")
+            .expect("narrow close");
+        assert!(
+            title.size.width > px(0.) && close.right() <= px(320.),
+            "{title:?} {close:?}"
+        );
         assert!(cx.debug_bounds("guic-button-window-minimize").is_some());
         assert!(cx.debug_bounds("guic-button-window-maximize").is_some());
         cx.simulate_click(close.center(), Modifiers::none());
@@ -13413,6 +13814,10 @@ mod tests {
         let find = cx
             .debug_bounds("guic-button-toolbar-find")
             .expect("Find toolbar control should render");
+        cx.simulate_click(find.center(), Modifiers::none());
+        assert!(cx.debug_bounds("terminal-search-surface").is_some());
+        cx.simulate_click(find.center(), Modifiers::none());
+        assert!(cx.debug_bounds("terminal-search-surface").is_none());
         cx.simulate_click(find.center(), Modifiers::none());
         workspace.update(cx, |workspace, _| {
             assert!(workspace.search_open);
