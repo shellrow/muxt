@@ -2,6 +2,23 @@
 
 For installation and default shortcuts, see the [README](../README.md).
 
+## Working with terminals
+
+Use the sidebar button to show the navigator and filter sessions by title,
+shell, or status. When space is tight, choose **More → Show Navigator**.
+The navigator remembers its preferred width when you resize the window.
+
+Choose **More → Zoom Active Pane** to give one terminal the full workspace.
+Use **Restore** in the toolbar to return to the layout. Splitting a zoomed
+terminal also reveals the layout so you can see both panes.
+
+Use **Find** to search the active terminal's history. While the search field
+has focus, press **Enter** for the next match or **Shift+Enter** for the
+previous one. **Esc** returns focus to the terminal. Use **Aa** for case
+sensitivity, **Word** for whole words, and `.*` for regular expressions.
+**Selection** limits the search to selected text. **Output** limits it to
+command output marked by shell integration.
+
 ## Settings
 
 Open **Settings** from the application menu or command palette. Choose a

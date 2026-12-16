@@ -79,8 +79,10 @@ cargo run -p muxt --locked
 
 ## Getting started
 
-On first launch, Muxt opens a local shell. Use **+** to add a terminal with a shell
-profile, **Split** to arrange panes, or the command palette to find an action.
+On first launch, Muxt opens a local shell. Use **+ New** to choose a shell
+profile, **Split** to arrange panes, or **Commands** to find an action.
+The folder button opens the local file explorer. In narrow windows, use
+**More** (the three dots) to reach the command palette, navigator, and settings.
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
