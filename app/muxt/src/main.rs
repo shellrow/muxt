@@ -7631,7 +7631,7 @@ impl TerminalWorkspace {
             },
         );
         let mut report = format!(
-            "Muxt {}\nplatform: {} {}\nbackend: GPUI/GUIC\nactive shell/profile: {}\npanes: {}\nOpenSSH ssh: {}\nOpenSSH sftp: {}\nfont request: {} {}pt weight {} line-height {}% ligatures {}\nfont fallback policy: installed platform monospace fallback with per-glyph shaping fallback\nsettings: {}\nworkspace snapshot: {}\ndebug logging: {}\ndiagnostic log: {}",
+            "Muxt {}\nplatform: {} {}\nactive shell/profile: {}\npanes: {}\nOpenSSH ssh: {}\nOpenSSH sftp: {}\nfont request: {} {}pt weight {} line-height {}% ligatures {}\nfont fallback policy: installed platform monospace fallback with per-glyph shaping fallback\nsettings: {}\nworkspace snapshot: {}\ndebug logging: {}\ndiagnostic log: {}",
             env!("CARGO_PKG_VERSION"),
             env::consts::OS,
             env::consts::ARCH,
