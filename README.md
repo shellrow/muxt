@@ -37,10 +37,18 @@ operations, shortcuts, conflict handling, and undo limits.
 
 ## Installation
 
-Build Muxt from source using the steps below. The workspace crates are not
-published for installation with `cargo install muxt`.
+### Download an installer (recommended)
 
-### Prerequisites
+Open [GitHub Releases](https://github.com/shellrow/muxt/releases) and expand
+**Assets** for the latest release. Download the installer for your operating
+system and CPU architecture, then run it to install Muxt.
+
+SSH and SFTP use `ssh` on `PATH`. Interactive SFTP also needs `sftp`. Local
+terminals work without either tool.
+
+### Build from source
+
+#### Prerequisites
 
 | Platform | Build requirements | Native backend |
 | --- | --- | --- |
@@ -49,9 +57,7 @@ published for installation with `cargo install muxt`.
 | Windows | MSVC Rust toolchain, Visual Studio C++ Build Tools, Windows SDK | DirectX |
 
 All platforms use Rust 1.95.0, pinned in `rust-toolchain.toml`.
-With rustup installed, Cargo selects this toolchain automatically. SSH and SFTP
-use `ssh` on `PATH`. Interactive SFTP also needs `sftp`. Local terminals work
-without either tool.
+With rustup installed, Cargo selects this toolchain automatically.
 
 On Ubuntu, install the build and runtime dependencies.
 
@@ -61,7 +67,7 @@ sudo apt-get install build-essential pkg-config libasound2-dev libfontconfig1-de
   libxkbcommon-x11-dev libx11-xcb-dev libwayland-dev libegl1 libvulkan1 openssh-client
 ```
 
-### Build and run
+#### Build and run
 
 ```sh
 git clone https://github.com/shellrow/muxt.git
