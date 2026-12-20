@@ -1,3 +1,4 @@
+use super::header::toolbar_popover;
 use super::*;
 use guic::icons::{Icon, IconName};
 use guic::prelude::Tooltip;
@@ -39,19 +40,25 @@ impl Tool {
             }
             Self::Navigator => (
                 "navigator",
-                include_bytes!("../../../assets/icons/navigator.svg"),
+                include_bytes!("../../../../assets/icons/navigator.svg"),
             ),
-            Self::Files => ("files", include_bytes!("../../../assets/icons/files.svg")),
+            Self::Files => (
+                "files",
+                include_bytes!("../../../../assets/icons/files.svg"),
+            ),
             Self::Commands => (
                 "commands",
-                include_bytes!("../../../assets/icons/commands.svg"),
+                include_bytes!("../../../../assets/icons/commands.svg"),
             ),
             Self::Restore => (
                 "restore",
-                include_bytes!("../../../assets/icons/restore.svg"),
+                include_bytes!("../../../../assets/icons/restore.svg"),
             ),
-            Self::Split => ("split", include_bytes!("../../../assets/icons/split.svg")),
-            Self::More => ("more", include_bytes!("../../../assets/icons/more.svg")),
+            Self::Split => (
+                "split",
+                include_bytes!("../../../../assets/icons/split.svg"),
+            ),
+            Self::More => ("more", include_bytes!("../../../../assets/icons/more.svg")),
         };
         canvas(
             |_, _, _| (),

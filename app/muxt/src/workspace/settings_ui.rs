@@ -1,4 +1,8 @@
+use super::bindings::apply_workspace_key_bindings;
+use super::preferences::{configure_crash_reports, configured_theme, on_off};
+use super::workspace_storage::settings_path;
 use super::*;
+use gpui::PathPromptOptions;
 use guic::core::{FocusTrap, OverlayFocus, OverlayPriority, overlay_portal};
 use guic::prelude::{Select, SelectItem, Switch};
 
@@ -1156,7 +1160,7 @@ mod tests {
             let result = std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args([
                     "--exact",
-                    "settings_ui::tests::profile_order_and_editor_return_to_the_opening_screen",
+                    "workspace::settings_ui::tests::profile_order_and_editor_return_to_the_opening_screen",
                 ])
                 .env(FIXTURE, directory.path())
                 .env("MUXT_STATE_DIR", directory.path())

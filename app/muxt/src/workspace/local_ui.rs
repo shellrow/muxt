@@ -1,5 +1,13 @@
 //! On-demand local explorer. Terminal surfaces remain unchanged while it is closed.
+#[cfg(test)]
+use super::bindings::{apply_workspace_key_bindings, configured_key_bindings};
 use super::local_files::{self as files, Conflict, Directory, Operation, Progress, Sort};
+use super::menus::anchored_context_menu;
+use super::sftp_transfers::format_bytes;
+use super::workspace_storage::{
+    atomic_replace_workspace_file, configured_startup_directory, current_working_directory,
+    settings_path,
+};
 use super::*;
 use gpui::{ScrollStrategy, StyledImage as _, UniformListScrollHandle, uniform_list};
 use notify::Watcher as _;

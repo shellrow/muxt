@@ -1,7 +1,10 @@
 //! Workspace paths, ownership, validation, migration, and atomic storage.
+use super::layout::stack_contains_tab;
 use super::*;
+use fs2::FileExt as _;
+use std::fs::OpenOptions;
 
-pub(super) fn workspace_snapshot_path() -> anyhow::Result<PathBuf> {
+pub(crate) fn workspace_snapshot_path() -> anyhow::Result<PathBuf> {
     let state_directory = platform_state_directory()?;
     fs::create_dir_all(&state_directory)?;
     Ok(state_directory.join(WORKSPACE_SNAPSHOT_FILE))
