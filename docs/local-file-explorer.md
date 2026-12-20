@@ -5,10 +5,15 @@ Command+Shift+E on macOS / Ctrl+Shift+E on Windows and Linux. Back to terminal
 restores terminal focus without changing the layout. Escape dismisses the
 current menu, prompt, or preview before closing the explorer.
 
-The explorer initially uses the active local terminal's recorded directory,
-then the configured startup directory or home. Later openings preserve the
-browsing session. Terminal folder navigates to the active local terminal's
-directory; output from local or remote terminals never navigates it automatically.
+On first open, both panes start in the active local terminal's directory.
+On macOS and Linux, Muxt checks the running shell's working directory even
+when the shell does not report directory changes through OSC 7. If that lookup
+is unavailable, Muxt uses the terminal's recorded directory, then the configured
+startup directory, Muxt's working directory, or the home directory.
+
+Reopening the explorer preserves each pane's browsing location. Choose
+Terminal folder to check the shell's directory again and navigate the active
+explorer pane there. Terminal output never moves the explorer automatically.
 
 ## Navigation
 

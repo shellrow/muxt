@@ -8,6 +8,49 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Query the shell only when the explorer needs its directory. A shell can
+/// change directories without emitting OSC 7.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn live_shell_directory(session: &LocalPtySession) -> Option<PathBuf> {
+    let pid = session.child_process_id()?;
+    let path = process_directory(pid)?;
+    // Discard the result if the child was reaped during the lookup.
+    (path.is_absolute() && session.child_process_id() == Some(pid)).then_some(path)
+}
+
+#[cfg(target_os = "linux")]
+fn process_directory(pid: libc::pid_t) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_directory(pid: libc::pid_t) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = i32::try_from(size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    // SAFETY: The buffer is aligned for this flavor, writable for exactly
+    // `size` bytes, and remains alive for the synchronous call.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: The full record was returned and all fields are integer data.
+    let info = unsafe { info.assume_init() };
+    let bytes = info.pvi_cdir.vip_path.as_flattened();
+    let end = bytes.iter().position(|&byte| byte == 0)?;
+    let path = std::ffi::OsString::from_vec(bytes[..end].iter().map(|&byte| byte as u8).collect());
+    Some(path.into())
+}
+
 pub(super) fn spawn_shell(
     shell: &str,
     columns: usize,

@@ -1740,6 +1740,18 @@ impl LocalPtySession {
         self.cwd.as_deref()
     }
 
+    /// Returns the Unix PTY child's PID until the child is reaped.
+    ///
+    /// This is a snapshot. The PID can be reused after the child exits.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn child_process_id(&self) -> Option<libc::pid_t> {
+        *self
+            .child_pid
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     /// Terminates the child process.
     pub fn terminate(&mut self) -> std::io::Result<()> {
         #[cfg(unix)]
