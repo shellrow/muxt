@@ -172,3 +172,172 @@ fn tmux_session_names_are_bounded_and_cannot_be_option_injections() {
     assert!(!valid_tmux_session_name(""));
     assert!(!valid_tmux_session_name(&"x".repeat(129)));
 }
+
+#[gpui::test]
+fn file_explorer_stays_local_for_disconnected_ssh_tabs(cx: &mut TestAppContext) {
+    cx.update(guic::init);
+    let root = tempfile::tempdir().expect("fixture");
+    let profile = quick_connect_profile("example.test").expect("profile");
+    let settings = AppSettings {
+        default_profile: "missing-test-shell".into(),
+        ssh_profiles: vec![profile.clone()],
+        ..AppSettings::default()
+    };
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        TerminalWorkspace::new(settings, None, root.path().join("workspace.json"), cx)
+    });
+    cx.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let pane = &mut this.panes[0];
+            pane.shell = format!("ssh:{}", profile.id).into();
+            pane.lifecycle = PaneLifecycle::Disconnected;
+            this.execute_command("files.open", window, cx);
+            assert_eq!(this.info_dialog, Some(InfoDialog::LocalFiles));
+            assert!(this.pending_confirmation.is_none());
+            assert!(this.sftp_browser.is_none());
+        });
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn file_explorer_confirms_the_active_ssh_destination(cx: &mut TestAppContext) {
+    use crate::workspace::bindings::configured_key_bindings;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Isolate PATH and settings so neither SSH nor SFTP can contact a real host.
+    const FIXTURE: &str = "MUXT_TEST_EXPLORER_SSH_DIR";
+    let Some(root) = env::var_os(FIXTURE) else {
+        let directory = tempfile::tempdir().expect("fixture");
+        let ssh = directory.path().join("ssh");
+        fs::write(
+            &ssh,
+            r#"#!/bin/sh
+case " $* " in
+  *" -s "*) printf '%s\n' "$@" > "$MUXT_TEST_EXPLORER_SSH_DIR/request"; exit 1 ;;
+  *) printf 'ready\n'; read line ;;
+esac
+"#,
+        )
+        .expect("fake ssh");
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).expect("executable");
+        let result = std::process::Command::new(env::current_exe().expect("test binary"))
+            .arg("file_explorer_confirms_the_active_ssh_destination")
+            .env(FIXTURE, directory.path())
+            .env("MUXT_STATE_DIR", directory.path())
+            .env("HOME", directory.path())
+            .env("PATH", directory.path())
+            .output()
+            .expect("isolated test");
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            directory.path().join("request").exists(),
+            "the isolated test must run"
+        );
+        return;
+    };
+    let root = PathBuf::from(root);
+    let request = root.join("request");
+    cx.update(guic::init);
+    let profile = quick_connect_profile("deploy@example.test:2222").expect("profile");
+    let settings = AppSettings {
+        default_profile: "missing-test-shell".into(),
+        ssh_profiles: vec![profile.clone()],
+        ..AppSettings::default()
+    };
+    cx.update(|cx| cx.bind_keys(configured_key_bindings(&settings)));
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        TerminalWorkspace::new(settings, None, root.join("workspace.json"), cx)
+    });
+    let open_ssh = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                // PTY reader threads cannot wake the single-threaded GPUI test scheduler.
+                this.output_events.close();
+                this.execute_command(&format!("ssh:{}", profile.id), window, cx);
+                let pane = this.panes.last_mut().expect("SSH pane");
+                assert!(pane.session.is_some());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while this.active_pane().expect("SSH pane").lifecycle == PaneLifecycle::Starting {
+                    assert!(Instant::now() < deadline, "SSH startup timed out");
+                    std::thread::sleep(Duration::from_millis(5));
+                    this.refresh_output(cx);
+                }
+            })
+        })
+    };
+    let click = |cx: &mut gpui::VisualTestContext, selector: &str| {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(bounds.center(), Modifiers::none());
+    };
+    open_ssh(cx);
+    click(cx, "guic-button-toolbar-files");
+    assert!(cx.debug_bounds("guic-button-Open SFTP").is_some());
+    workspace.update(cx, |this, _| {
+        assert!(this.info_dialog.is_none());
+        assert!(this.sftp_browser.is_none());
+    });
+    click(cx, "guic-button-Cancel");
+    workspace.update(cx, |this, _| assert!(this.pending_confirmation.is_none()));
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("secondary-shift-e");
+    assert!(cx.debug_bounds("guic-button-Open SFTP").is_some());
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    workspace.update(cx, |this, _| {
+        assert!(this.pending_confirmation.is_none());
+        assert!(this.info_dialog.is_none());
+    });
+    assert!(!request.exists());
+    click(cx, "guic-button-toolbar-files");
+    workspace.update(cx, |this, _| {
+        this.ssh_profiles[0].host = "changed.test".into()
+    });
+    click(cx, "guic-button-Open SFTP");
+    assert!(!request.exists());
+    workspace.update(cx, |this, _| {
+        assert!(this.sftp_browser.is_none());
+        this.ssh_profiles[0] = profile.clone();
+    });
+
+    // A second tab for the same host must not inherit the first tab's confirmation.
+    click(cx, "guic-button-toolbar-files");
+    open_ssh(cx);
+    click(cx, "guic-button-Open SFTP");
+    workspace.update(cx, |this, _| assert!(this.sftp_browser.is_none()));
+    assert!(!request.exists());
+
+    click(cx, "guic-button-toolbar-files");
+    click(cx, "guic-button-Open SFTP");
+    cx.run_until_parked();
+    let args = fs::read_to_string(request).expect("SFTP request");
+    assert!(args.ends_with("-p\n2222\n--\ndeploy@example.test\nsftp\n"));
+    assert!(cx.debug_bounds("sftp-browser-card").is_some());
+    workspace.update(cx, |this, _| {
+        assert!(
+            this.sftp_browser
+                .as_ref()
+                .expect("browser")
+                .matches_profile(&profile)
+        );
+    });
+    cx.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let generation = this.sftp_browser_generation;
+            this.execute_command("files.open", window, cx);
+            assert!(this.pending_confirmation.is_none());
+            assert_eq!(this.info_dialog, Some(InfoDialog::SftpBrowser));
+            assert_eq!(this.sftp_browser_generation, generation);
+            this.terminate_all_sessions();
+        });
+    });
+}

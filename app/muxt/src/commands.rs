@@ -706,9 +706,9 @@ impl WorkspaceCommand {
             Self::OpenLocalFiles => meta(
                 "files.open",
                 "Open File Explorer",
-                "Browse and manage local files in the terminal workspace",
+                "Browse local files or open SFTP for the active SSH profile",
                 "File",
-                &["files", "explorer", "finder", "folders", "local"],
+                &["files", "explorer", "finder", "folders", "local", "sftp"],
                 Safe,
             ),
             Self::OpenSftp => meta(

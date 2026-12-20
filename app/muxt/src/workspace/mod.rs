@@ -304,6 +304,7 @@ enum PendingConfirmation {
         text: String,
     },
     OpenLink(String),
+    OpenSftp(Arc<SshProfile>),
     DeleteProfile(String),
     ImportSettings {
         file: String,
@@ -434,6 +435,8 @@ struct TerminalPane {
     working_directory: Option<PathBuf>,
     model: SharedTerminalModel,
     session: Option<LocalPtySession>,
+    // Each SSH launch owns a distinct snapshot, even when reusing a saved profile.
+    ssh_launch: Option<Arc<SshProfile>>,
     status: TerminalTabStatus,
     input_state: Entity<TerminalInputState>,
     focus: FocusHandle,

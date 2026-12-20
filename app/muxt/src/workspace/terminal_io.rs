@@ -128,7 +128,8 @@ impl TerminalWorkspace {
                         ambiguous_width_is_wide: self.settings.ambiguous_width == 2,
                     },
                 ) {
-                    Ok(session) => {
+                    Ok((session, ssh_launch)) => {
+                        pane.ssh_launch = ssh_launch;
                         pane.session = Some(session);
                         pane.status = TerminalTabStatus::running();
                         pane.lifecycle = PaneLifecycle::Reconnecting;

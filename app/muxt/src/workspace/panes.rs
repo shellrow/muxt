@@ -30,9 +30,10 @@ impl TerminalWorkspace {
             working_directory.as_ref(),
             services,
         );
-        let (session, status, lifecycle) = match session {
-            Ok(session) => (
+        let (session, ssh_launch, status, lifecycle) = match session {
+            Ok((session, ssh_launch)) => (
                 Some(session),
+                ssh_launch,
                 TerminalTabStatus::running(),
                 PaneLifecycle::Idle,
             ),
@@ -41,6 +42,7 @@ impl TerminalWorkspace {
                     .borrow_mut()
                     .write(&format!("failed to start shell `{shell}`: {error}\r\n"));
                 (
+                    None,
                     None,
                     TerminalTabStatus::exited(-1),
                     PaneLifecycle::Failed(SharedString::from(error.to_string())),
@@ -55,6 +57,7 @@ impl TerminalWorkspace {
             working_directory,
             model,
             session,
+            ssh_launch,
             status,
             input_state: cx.new(|_| TerminalInputState::new()),
             focus: cx.focus_handle(),
@@ -267,7 +270,10 @@ impl TerminalWorkspace {
         // Replies belong to the old child even when the pane retains its history.
         drop(pane.model.borrow_mut().take_response_bytes());
         let restart_result = if let Some(session) = &mut pane.session {
-            session.restart()
+            session.restart().map(|()| {
+                // Restart reuses the original command, even if the profile was edited.
+                pane.ssh_launch = pane.ssh_launch.as_deref().cloned().map(Arc::new);
+            })
         } else {
             spawn_shell(
                 pane.shell.as_ref(),
@@ -286,7 +292,8 @@ impl TerminalWorkspace {
                     ambiguous_width_is_wide: self.settings.ambiguous_width == 2,
                 },
             )
-            .map(|session| {
+            .map(|(session, ssh_launch)| {
+                pane.ssh_launch = ssh_launch;
                 pane.session = Some(session);
             })
         };

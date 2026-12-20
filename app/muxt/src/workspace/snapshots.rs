@@ -99,6 +99,7 @@ impl TerminalWorkspace {
                         working_directory,
                         model,
                         session: None,
+                        ssh_launch: None,
                         status: TerminalTabStatus::exited(0),
                         input_state: cx.new(|_| TerminalInputState::new()),
                         focus: cx.focus_handle(),

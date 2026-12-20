@@ -5,6 +5,11 @@ Command+Shift+E on macOS / Ctrl+Shift+E on Windows and Linux. Back to terminal
 restores terminal focus without changing the layout. Escape dismisses the
 current menu, prompt, or preview before closing the explorer.
 
+With an active SSH session opened through Muxt, **Open File Explorer** asks
+whether to open the [SFTP explorer](user-guide.md#sftp-file-explorer) for that
+host. Choose **Cancel** or press Escape to return to the terminal. Running
+`ssh` manually in a local shell keeps the local explorer shortcut.
+
 On first open, both panes start in the active local terminal's directory.
 On macOS and Linux, Muxt checks the running shell's working directory even
 when the shell does not report directory changes through OSC 7. If that lookup

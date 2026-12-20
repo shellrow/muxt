@@ -38,6 +38,17 @@ impl TerminalWorkspace {
                     Some(id.escape_debug().to_string())
                 }
                 PendingConfirmation::OpenLink(url) => Some(url.escape_debug().to_string()),
+                PendingConfirmation::OpenSftp(profile) => Some(if profile.use_ssh_config {
+                    format!("OpenSSH alias “{}”", profile.id.escape_debug())
+                } else if profile.inherit_ssh_port {
+                    profile.destination().escape_debug().to_string()
+                } else {
+                    format!(
+                        "{} (port {})",
+                        profile.destination().escape_debug(),
+                        profile.port
+                    )
+                }),
                 PendingConfirmation::Paste { pane_id, text } => {
                     let title = self
                         .panes
@@ -117,6 +128,11 @@ impl TerminalWorkspace {
                     "Open external link?",
                     "This target was supplied by terminal output. Continue only if you trust its source.",
                     "Open Link",
+                ),
+                PendingConfirmation::OpenSftp(_) => (
+                    "Open SFTP explorer?",
+                    "Muxt will start a separate SFTP connection using this SSH profile. Password prompts are unavailable.",
+                    "Open SFTP",
                 ),
                 PendingConfirmation::ImportSettings { .. } => (
                     "Replace current settings?",
@@ -222,6 +238,9 @@ impl TerminalWorkspace {
                                 cx.open_url(&url);
                                 this.status = SharedString::from("Opened confirmed external link");
                                 this.focus_active_terminal_next_frame(window, cx);
+                            }
+                            PendingConfirmation::OpenSftp(launch) => {
+                                this.confirm_ssh_explorer(&launch, window, cx);
                             }
                             PendingConfirmation::ImportSettings { settings, .. } => {
                                 let result = settings_path().and_then(|path| {

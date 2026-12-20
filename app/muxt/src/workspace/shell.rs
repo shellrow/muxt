@@ -5,6 +5,7 @@ use muxt_terminal::{LocalPtySession, TerminalShellProfile};
 use std::{
     env,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -57,9 +58,10 @@ pub(super) fn spawn_shell(
     rows: usize,
     working_directory: Option<&PathBuf>,
     services: PaneServices<'_>,
-) -> anyhow::Result<LocalPtySession> {
+) -> anyhow::Result<(LocalPtySession, Option<Arc<SshProfile>>)> {
     let notify = pty_notifier(services.output_events);
-    if let Some(profile_id) = shell.strip_prefix("ssh:") {
+    let mut ssh_launch = None;
+    let session = if let Some(profile_id) = shell.strip_prefix("ssh:") {
         let profile = services
             .ssh_profiles
             .iter()
@@ -68,6 +70,7 @@ pub(super) fn spawn_shell(
         ensure_local_forward_ports_available(profile)?;
         let program = find_executable("ssh")
             .ok_or_else(|| anyhow::anyhow!("OpenSSH `ssh` was not found on PATH"))?;
+        ssh_launch = Some(Arc::new(profile.clone()));
         LocalPtySession::spawn_command_with_args_and_notifier(
             program,
             profile.command_args(),
@@ -163,7 +166,8 @@ pub(super) fn spawn_shell(
         } else {
             LocalPtySession::spawn_command_with_notifier(shell, columns, rows, notify)
         }
-    }
+    }?;
+    Ok((session, ssh_launch))
 }
 
 pub(super) fn ensure_local_forward_ports_available(profile: &SshProfile) -> anyhow::Result<()> {

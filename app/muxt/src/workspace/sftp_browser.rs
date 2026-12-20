@@ -5,6 +5,63 @@ use super::*;
 use crate::sftp::run_sftp_batch_cancellable;
 
 impl TerminalWorkspace {
+    pub(super) fn open_file_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_confirmation.is_some() || self.sftp_browser.is_some() {
+            return;
+        }
+        if let Some(profile) = self.active_ssh_launch() {
+            self.search_open = false;
+            self.pending_confirmation = Some(PendingConfirmation::OpenSftp(profile));
+            cx.notify();
+        } else {
+            self.open_local_files(window, cx);
+        }
+    }
+
+    fn active_ssh_launch(&mut self) -> Option<Arc<SshProfile>> {
+        let pane = self
+            .panes
+            .iter_mut()
+            .find(|pane| pane.id == self.active_pane_id)?;
+        let launch = pane.ssh_launch.as_ref()?;
+        if !matches!(
+            pane.lifecycle,
+            PaneLifecycle::Idle | PaneLifecycle::Running | PaneLifecycle::Busy
+        ) || !pane.status.is_running()
+            || !pane.session.as_mut()?.is_running()
+        {
+            return None;
+        }
+        // The profile ID can be reused for a different destination while SSH is running.
+        let current = self
+            .ssh_profiles
+            .iter()
+            .find(|profile| profile.id == launch.id)?;
+        (current.native_sftp_args() == launch.native_sftp_args()).then(|| Arc::clone(launch))
+    }
+
+    pub(super) fn confirm_ssh_explorer(
+        &mut self,
+        launch: &Arc<SshProfile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Opening another browser would cancel the current browser's transfers.
+        if self.sftp_browser.is_some() {
+            return;
+        }
+        if self
+            .active_ssh_launch()
+            .is_some_and(|active| Arc::ptr_eq(&active, launch))
+        {
+            self.open_sftp_browser(&launch.id, cx);
+        } else {
+            self.status =
+                "SSH session or profile changed. Select the SSH tab and try again.".into();
+            self.focus_active_terminal_next_frame(window, cx);
+        }
+    }
+
     pub(super) fn open_sftp_browser(&mut self, profile_id: &str, cx: &mut Context<Self>) {
         let Some(profile) = self
             .ssh_profiles

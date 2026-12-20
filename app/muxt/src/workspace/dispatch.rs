@@ -191,7 +191,7 @@ impl TerminalWorkspace {
                 self.add_terminal(&profile, window, cx);
             }
             WorkspaceCommand::NewWindow => self.open_new_window(cx),
-            WorkspaceCommand::OpenLocalFiles => self.open_local_files(window, cx),
+            WorkspaceCommand::OpenLocalFiles => self.open_file_explorer(window, cx),
             WorkspaceCommand::SplitRight
             | WorkspaceCommand::SplitDown
             | WorkspaceCommand::DuplicateTab

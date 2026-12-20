@@ -89,6 +89,7 @@ impl TerminalWorkspace {
             shell: shell.clone(),
             working_directory: None,
             model,
+            ssh_launch: (!sftp && session.is_some()).then(|| Arc::new(profile.clone())),
             session,
             status,
             input_state: cx.new(|_| TerminalInputState::new()),

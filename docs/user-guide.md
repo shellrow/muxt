@@ -163,6 +163,12 @@ live screen. Full-screen applications use a separate screen buffer.
 
 ## SFTP file explorer
 
+In an active **Open SSH** or **Quick Connect SSH** tab, choose **Open File
+Explorer** and review the destination. **Open SFTP** starts a separate
+connection using the tab's SSH profile. **Cancel** or Escape returns to the
+terminal without connecting. To choose a different profile, use **Open SFTP**
+from the File menu.
+
 The native SFTP explorer requires an already trusted host and noninteractive
 credentials, such as an SSH key or agent. Use interactive SSH first if you need
 to verify a new host key.
