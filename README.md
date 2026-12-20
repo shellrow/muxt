@@ -37,10 +37,18 @@ operations, shortcuts, conflict handling, and undo limits.
 
 ## Installation
 
-Build Muxt from source using the steps below. The workspace crates are not
-published for installation with `cargo install muxt`.
+### Download an installer (recommended)
 
-### Prerequisites
+Open [GitHub Releases](https://github.com/shellrow/muxt/releases) and expand
+**Assets** for the latest release. Download the installer for your operating
+system and CPU architecture, then run it to install Muxt.
+
+SSH and SFTP use `ssh` on `PATH`. Interactive SFTP also needs `sftp`. Local
+terminals work without either tool.
+
+### Build from source
+
+#### Prerequisites
 
 | Platform | Build requirements | Native backend |
 | --- | --- | --- |
@@ -49,8 +57,7 @@ published for installation with `cargo install muxt`.
 | Windows | MSVC Rust toolchain, Visual Studio C++ Build Tools, Windows SDK | DirectX |
 
 All platforms use Rust 1.95.0, pinned in `rust-toolchain.toml`.
-With rustup installed, Cargo selects this toolchain automatically. SSH and SFTP
-require the OpenSSH client tools on `PATH`; local terminals work without them.
+With rustup installed, Cargo selects this toolchain automatically.
 
 On Ubuntu, install the build and runtime dependencies.
 
@@ -60,10 +67,7 @@ sudo apt-get install build-essential pkg-config libasound2-dev libfontconfig1-de
   libxkbcommon-x11-dev libx11-xcb-dev libwayland-dev libegl1 libvulkan1 openssh-client
 ```
 
-CI runs tests and Clippy on all three platforms. This does not cover native
-rendering, input methods, accessibility, or installer behavior.
-
-### Build and run
+#### Build and run
 
 ```sh
 git clone https://github.com/shellrow/muxt.git
@@ -81,8 +85,10 @@ cargo run -p muxt --locked
 
 ## Getting started
 
-Muxt opens a local shell on launch. Use **+** to add a terminal with a shell
-profile, **Split** to arrange panes, or the command palette to find an action.
+On first launch, Muxt opens a local shell. Use **+ New** to choose a shell
+profile, **Split** to arrange panes, or **Commands** to find an action.
+The folder button opens the local file explorer. In narrow windows, use
+**More** (the three dots) to reach the command palette, navigator, and settings.
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
@@ -96,7 +102,7 @@ profile, **Split** to arrange panes, or the command palette to find an action.
 | Save workspace | Command+Shift+S | Ctrl+Shift+S |
 
 These are the defaults for a new configuration. Search the command palette for
-**Quick Connect** to start SSH or SFTP, or select a profile discovered from
+**Quick Connect** to start SSH or open the SFTP browser, or select a profile from
 `~/.ssh/config`. OpenSSH handles authentication and host-key verification.
 The native SFTP browser requires an already trusted host and noninteractive
 credentials, such as an SSH key or agent.
@@ -113,7 +119,7 @@ Settings and workspace state are stored in:
 | --- | --- |
 | macOS | `~/Library/Application Support/muxt/` |
 | Linux | `$XDG_STATE_HOME/muxt/` or `~/.local/state/muxt/` |
-| Windows | `%LOCALAPPDATA%\muxt\` |
+| Windows | `%LOCALAPPDATA%\muxt\` or `%APPDATA%\muxt\` |
 
 Use **Settings** in the command palette or edit `settings.json` in that directory.
 Settings include terminal appearance, key bindings, shell arguments and

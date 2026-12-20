@@ -1,5 +1,13 @@
 //! On-demand local explorer. Terminal surfaces remain unchanged while it is closed.
+#[cfg(test)]
+use super::bindings::{apply_workspace_key_bindings, configured_key_bindings};
 use super::local_files::{self as files, Conflict, Directory, Operation, Progress, Sort};
+use super::menus::anchored_context_menu;
+use super::sftp_transfers::format_bytes;
+use super::workspace_storage::{
+    atomic_replace_workspace_file, configured_startup_directory, current_working_directory,
+    settings_path,
+};
 use super::*;
 use gpui::{ScrollStrategy, StyledImage as _, UniformListScrollHandle, uniform_list};
 use notify::Watcher as _;
@@ -319,7 +327,16 @@ impl TerminalWorkspace {
                     && !p.shell.starts_with("sftp:")
                     && !p.shell.starts_with("tmux:")
             })
-            .and_then(|p| p.working_directory.clone())
+            .and_then(|pane| {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if !pane.shell.starts_with("tmux-new:")
+                    && !pane.shell.starts_with("task:")
+                    && let Some(path) = pane.session.as_ref().and_then(shell::live_shell_directory)
+                {
+                    return Some(path);
+                }
+                pane.working_directory.clone()
+            })
             .or_else(|| configured_startup_directory(&self.settings))
     }
     fn save_local_preferences(&self, cx: &mut Context<Self>) {
@@ -331,8 +348,7 @@ impl TerminalWorkspace {
         let task = cx.background_executor().spawn(async move {
             let path = preferences_path()?;
             let bytes = serde_json::to_vec_pretty(&prefs)?;
-            atomic_replace_workspace_file(&path, &bytes, |p, data| {
-                let mut f = fs::File::create(p)?;
+            atomic_replace_workspace_file(&path, &bytes, |f, data| {
                 f.write_all(data)?;
                 f.sync_all()
             })
@@ -2367,6 +2383,88 @@ mod tests {
 mod integration_tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[gpui::test]
+    fn explorer_uses_live_shell_directory_without_osc7_and_preserves_browsing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(guic::init);
+        let fixture = tempfile::tempdir().expect("fixture");
+        let root = fixture.path().canonicalize().expect("root");
+        let home = root.join("test home \u{1f3e0}");
+        fs::create_dir(&home).expect("home");
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            TerminalWorkspace::new(
+                AppSettings {
+                    default_profile: "missing-test-shell".into(),
+                    startup_directory: Some(root.clone()),
+                    ..AppSettings::default()
+                },
+                None,
+                root.join("workspace.json"),
+                cx,
+            )
+        });
+        let (ready, output) = std::sync::mpsc::channel();
+        let shell = if cfg!(target_os = "macos") {
+            "/bin/zsh"
+        } else {
+            "/bin/sh"
+        };
+        let mut session = LocalPtySession::spawn_task_with_notifier(
+            shell,
+            ["-fc", "cd ~ && printf x && read value"],
+            Some(root.clone()),
+            [("HOME", home.to_str().expect("UTF-8 path"))],
+            80,
+            24,
+            move || {
+                let _ = ready.send(());
+            },
+        )
+        .expect("shell");
+        output
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shell changed directory");
+        assert_eq!(session.drain_output(), b"x");
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                assert_eq!(this.local_terminal_directory(), Some(root.clone()));
+                this.panes[0].session = Some(session);
+                this.open_local_files(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                for pane in &this.local_ui.panes {
+                    assert_eq!(pane.directory.path, home);
+                }
+                this.apply_local_action("local.up", "0", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.dismiss_local_files(window, cx);
+                this.open_local_files(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                assert_eq!(this.local_ui.panes[0].directory.path, root);
+                assert_eq!(this.local_ui.panes[1].directory.path, home);
+                this.apply_local_action("local.terminal_folder", "0", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |this, _| {
+            assert_eq!(this.local_ui.panes[0].directory.path, home);
+            this.terminate_all_sessions();
+        });
+    }
 
     #[gpui::test]
     fn local_copy_paste_and_terminal_directory_use_the_visible_pane(cx: &mut TestAppContext) {

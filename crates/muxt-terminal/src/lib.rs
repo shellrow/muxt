@@ -81,6 +81,15 @@ pub struct TerminalGridSize {
     pub rows: usize,
 }
 
+impl TerminalGridSize {
+    // The PTY and model must agree even when a window exceeds the cell budget.
+    fn bounded(columns: usize, rows: usize) -> Self {
+        let columns = columns.clamp(1, 512);
+        let rows = rows.clamp(1, 256).min(32_768 / columns);
+        Self { columns, rows }
+    }
+}
+
 /// A terminal grid position.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TerminalPosition {
@@ -827,6 +836,15 @@ impl TerminalLine {
     #[must_use]
     pub fn is_wrapped(&self) -> bool {
         self.wrapped
+    }
+
+    fn is_unused(&self) -> bool {
+        !self.wrapped
+            && self.cells().iter().all(|cell| {
+                cell.text.as_ref() == " "
+                    && cell.style == TerminalStyle::default()
+                    && cell.hyperlink.is_none()
+            })
     }
 
     fn resize(&mut self, columns: usize) {
@@ -1722,6 +1740,18 @@ impl LocalPtySession {
         self.cwd.as_deref()
     }
 
+    /// Returns the Unix PTY child's PID until the child is reaped.
+    ///
+    /// This is a snapshot. The PID can be reused after the child exits.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn child_process_id(&self) -> Option<libc::pid_t> {
+        *self
+            .child_pid
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     /// Terminates the child process.
     pub fn terminate(&mut self) -> std::io::Result<()> {
         #[cfg(unix)]
@@ -2000,8 +2030,7 @@ impl TerminalModel {
     /// lines and a 64 MiB history allocation budget.
     #[must_use]
     pub fn new(columns: usize, rows: usize) -> Self {
-        let columns = columns.clamp(1, 512);
-        let rows = rows.clamp(1, 256).min(32768 / columns);
+        let TerminalGridSize { columns, rows } = TerminalGridSize::bounded(columns, rows);
         Self {
             columns,
             rows,
@@ -2827,10 +2856,27 @@ impl TerminalModel {
         std::mem::take(&mut self.response_bytes)
     }
 
+    /// Sends pending replies in one write. On `WouldBlock` the entire batch
+    /// stays buffered for retry, even if no further output arrives. Other
+    /// errors discard it. Drain any remaining replies with
+    /// [`Self::take_response_bytes`] before attaching a different process.
+    pub fn flush_responses(
+        &mut self,
+        transport: &mut impl TerminalTransport,
+    ) -> std::io::Result<()> {
+        if self.response_bytes.is_empty() {
+            return Ok(());
+        }
+        let result = transport.write(&self.response_bytes);
+        if !matches!(&result, Err(error) if error.kind() == ErrorKind::WouldBlock) {
+            self.response_bytes.clear();
+        }
+        result
+    }
+
     /// Resizes the visible grid.
     pub fn resize(&mut self, columns: usize, rows: usize) {
-        let columns = columns.clamp(1, 512);
-        let rows = rows.clamp(1, 256).min(32768 / columns);
+        let TerminalGridSize { columns, rows } = TerminalGridSize::bounded(columns, rows);
         if columns != self.columns || rows != self.rows {
             self.search_reset_sequence = self.search_reset_sequence.wrapping_add(1);
             if self.modes.alternate_screen {
@@ -2868,14 +2914,7 @@ impl TerminalModel {
                 let mut removed = 0;
                 while self.lines.len() > rows
                     && self.lines.len() > self.cursor.row + 1
-                    && self.lines.last().is_some_and(|line| {
-                        !line.wrapped
-                            && line.cells().iter().all(|cell| {
-                                cell.text.as_ref() == " "
-                                    && cell.style == TerminalStyle::default()
-                                    && cell.hyperlink.is_none()
-                            })
-                    })
+                    && self.lines.last().is_some_and(TerminalLine::is_unused)
                 {
                     self.lines.pop();
                 }
@@ -3049,6 +3088,15 @@ impl TerminalModel {
             })
             .copied()
         {
+            // A split can change both dimensions at once. Consume unused space
+            // below the cursor before pushing a wrapped prompt into history.
+            while !self.modes.alternate_screen
+                && reflowed.len() > rows
+                && reflowed.len() > position.row + 1
+                && reflowed.last().is_some_and(TerminalLine::is_unused)
+            {
+                reflowed.pop();
+            }
             let span = reflowed
                 .get(position.row)
                 .and_then(|line| line.cells.get(position.column))
@@ -3101,9 +3149,10 @@ impl TerminalModel {
                 let selection_start = anchor.row.min(head.row);
                 let selection_end = anchor.row.max(head.row);
                 let live_start = total_rows.saturating_sub(rows);
-                let desired_start = selection_end
-                    .saturating_add(1)
-                    .saturating_sub(rows)
+                // Move only as far as needed to keep the selection visible.
+                let desired_start = live_start
+                    .saturating_sub(self.viewport_offset)
+                    .max(selection_end.saturating_add(1).saturating_sub(rows))
                     .min(selection_start)
                     .min(live_start);
                 self.viewport_offset = live_start
@@ -3514,8 +3563,9 @@ impl TerminalModel {
     fn queue_response(&mut self, bytes: impl AsRef<[u8]>) {
         let remaining = MAX_PROTOCOL_RESPONSE_BYTES.saturating_sub(self.response_bytes.len());
         let bytes = bytes.as_ref();
-        self.response_bytes
-            .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        if bytes.len() <= remaining {
+            self.response_bytes.extend_from_slice(bytes);
+        }
     }
 
     fn map_charset_char(&self, ch: char) -> char {
@@ -5598,10 +5648,10 @@ fn terminal_grid_size_for_bounds(
     let height = f32::from(bounds.size.height).max(0.0);
     let cell_width = f32::from(metrics.cell_width).max(1.0);
     let line_height = f32::from(metrics.line_height).max(1.0);
-    TerminalGridSize {
-        columns: (width / cell_width).floor().max(1.0) as usize,
-        rows: (height / line_height).floor().max(1.0) as usize,
-    }
+    TerminalGridSize::bounded(
+        (width / cell_width).floor() as usize,
+        (height / line_height).floor() as usize,
+    )
 }
 
 fn terminal_font_family(
@@ -7591,6 +7641,34 @@ mod tests {
     }
 
     #[test]
+    fn pane_resize_uses_blank_space_before_moving_output_to_history() {
+        let mut model = TerminalModel::new(16, 8);
+        model.write("prompt> line");
+        model.resize(8, 4);
+        assert!(model.scrollback().is_empty());
+        assert_eq!(model.lines()[0].text(), "prompt>");
+        assert_eq!(model.lines()[1].text(), "line");
+        assert_eq!(model.cursor(), TerminalPosition { row: 1, column: 4 });
+        model.write("!\r\nnext");
+        model.resize(16, 3);
+        assert_eq!(model.lines()[0].text(), "prompt> line!");
+        assert_eq!(model.lines()[1].text(), "next");
+    }
+
+    #[test]
+    fn pane_resize_keeps_a_visible_search_selection_in_the_live_view() {
+        let mut model = TerminalModel::new(16, 4);
+        model.write("old\r\nolder\r\nthird\r\nmatch\r\nprompt");
+        let result = model.search("match", false)[0];
+        assert!(model.reveal_search_match(result));
+        assert_eq!(model.viewport_offset(), 0);
+        model.resize(10, 4);
+        assert_eq!(model.viewport_offset(), 0);
+        assert_eq!(model.selected_text().as_deref(), Some("match"));
+        assert_eq!(model.viewport_lines()[3].text(), "prompt");
+    }
+
+    #[test]
     fn terminal_resize_reflows_soft_wrapped_lines_wider() {
         let mut model = TerminalModel::new(4, 3);
         model.write("abcdef");
@@ -8493,12 +8571,66 @@ mod tests {
     }
 
     #[test]
+    fn response_retry_preserves_order_and_does_not_replay_accepted_bytes() {
+        struct Sink(Vec<u8>, bool);
+        impl super::TerminalTransport for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+                if self.1 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                self.0.extend(bytes);
+                Ok(())
+            }
+
+            fn resize(&mut self, _: usize, _: usize) -> std::io::Result<()> {
+                unreachable!()
+            }
+        }
+        let mut model = TerminalModel::new(80, 24);
+        let mut sink = Sink(Vec::new(), true);
+        model.write("\x1b[5n");
+        assert!(model.flush_responses(&mut sink).is_err());
+        model.write("\x1b[6n");
+        sink.1 = false;
+        model.flush_responses(&mut sink).expect("retry");
+        model.flush_responses(&mut sink).expect("empty");
+        assert_eq!(sink.0, b"\x1b[0n\x1b[1;1R");
+        sink.1 = true;
+        model.write("\x1b[5n");
+        assert!(model.flush_responses(&mut sink).is_err());
+        drop(model.take_response_bytes());
+        let mut next = Sink(Vec::new(), false);
+        model.flush_responses(&mut next).expect("new process");
+        assert!(next.0.is_empty());
+    }
+
+    #[test]
+    fn response_quota_never_splits_a_control_sequence() {
+        let mut model = TerminalModel::new(80, 24);
+        model
+            .response_bytes
+            .resize(super::MAX_PROTOCOL_RESPONSE_BYTES - 1, 0);
+        model.write("\x1b[5n");
+        assert_eq!(
+            model.take_response_bytes().len(),
+            super::MAX_PROTOCOL_RESPONSE_BYTES - 1
+        );
+        model.write("\x1b[5n");
+        assert_eq!(model.take_response_bytes(), b"\x1b[0n");
+    }
+
+    #[test]
     fn terminal_grid_size_uses_rendered_bounds_and_cell_metrics() {
         let metrics = TerminalFontMetrics {
             cell_width: px(8.0),
             line_height: px(18.0),
         };
 
+        let large = super::terminal_grid_size_for_bounds(
+            Bounds::new(point(px(0.0), px(0.0)), size(px(5120.0), px(2880.0))),
+            metrics,
+        );
+        assert_eq!((large.columns, large.rows), (512, 64));
         assert_eq!(
             super::terminal_grid_size_for_bounds(
                 Bounds::new(point(px(0.0), px(0.0)), size(px(81.0), px(37.0))),

@@ -135,7 +135,7 @@ ssh_config="$test_root/ssh_config"
   echo "  UserKnownHostsFile $known_hosts"
   echo "  StrictHostKeyChecking accept-new"
   echo "  BatchMode yes"
-  echo "  ConnectTimeout 3"
+  echo "  ConnectTimeout 8"
 } >"$ssh_config"
 
 key_result="$(ssh -F "$ssh_config" -o ProxyJump=none target printf muxt-key-auth)"
@@ -144,7 +144,9 @@ key_result="$(ssh -F "$ssh_config" -o ProxyJump=none target printf muxt-key-auth
 eval "$(ssh-agent -s)" >/dev/null
 test_agent_pid="$SSH_AGENT_PID"
 ssh-add "$client_key" >/dev/null
-agent_result="$(ssh -F "$ssh_config" -o ProxyJump=none -o IdentityFile=none -o IdentitiesOnly=no target printf muxt-agent-auth)"
+# Use a separate configuration so the file-based identity cannot mask agent failures.
+agent_result="$(ssh -F none -o BatchMode=yes -o IdentityFile=none -o StrictHostKeyChecking=yes \
+  -o "UserKnownHostsFile=$known_hosts" -p "$target_port" 127.0.0.1 printf muxt-agent-auth)"
 [[ "$agent_result" == "muxt-agent-auth" ]]
 
 proxy_result="$(ssh -F "$ssh_config" target printf muxt-proxy-jump)"
@@ -174,9 +176,17 @@ set -e
 [[ -s "$askpass_log" ]]
 grep -qi "permission denied" "$test_root/password.stderr"
 
-ssh -F "$ssh_config" -o ProxyJump=none target sleep 30 &
+# Wait for proof of an established session. A failed connection must not
+# count as a successful disconnect test on a busy runner.
+ssh -F "$ssh_config" -o ProxyJump=none target 'echo ready && exec sleep 30' \
+  >"$test_root/disconnect.stdout" &
 disconnect_client=$!
-sleep 0.2
+for _ in $(seq 1 200); do
+  grep -qx ready "$test_root/disconnect.stdout" && break
+  kill -0 "$disconnect_client" 2>/dev/null || break
+  sleep 0.05
+done
+grep -qx ready "$test_root/disconnect.stdout"
 stop_server target
 set +e
 wait "$disconnect_client"

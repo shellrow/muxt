@@ -441,11 +441,15 @@ impl AppSettings {
             "recent_remote_profiles must not contain more than 20 entries"
         );
         anyhow::ensure!(
+            !self.default_profile.trim().is_empty() && !self.default_profile.contains('\0'),
+            "default_profile is invalid"
+        );
+        anyhow::ensure!(
             self.shell_arguments.len() <= 256
                 && self
                     .shell_arguments
                     .iter()
-                    .all(|argument| argument.len() <= 4096),
+                    .all(|argument| argument.len() <= 4096 && !argument.contains('\0')),
             "shell_arguments are invalid"
         );
         anyhow::ensure!(
@@ -457,7 +461,7 @@ impl AppSettings {
                 && self
                     .shell_environment
                     .values()
-                    .all(|value| value.len() <= 64 * 1024),
+                    .all(|value| value.len() <= 64 * 1024 && !value.contains('\0')),
             "shell_environment is invalid"
         );
         validate_keymap(&self.effective_keymap(), true, current_platform())?;
@@ -596,6 +600,15 @@ impl TaskProfile {
         anyhow::ensure!(
             !self.executable.as_os_str().is_empty(),
             "task profile executable is empty"
+        );
+        anyhow::ensure!(
+            !self.executable.as_os_str().as_encoded_bytes().contains(&0)
+                && self
+                    .arguments
+                    .iter()
+                    .chain(self.environment.values())
+                    .all(|s| !s.contains('\0')),
+            "task profile contains a NUL byte"
         );
         anyhow::ensure!(
             self.arguments.len() <= 256,
@@ -861,7 +874,7 @@ impl SshProfile {
     }
 
     pub fn command_args(&self) -> Vec<String> {
-        let mut args = self.connection_options();
+        let mut args = self.connection_options(true);
         if self.use_ssh_config {
             args.push("--".into());
             args.push(self.id.clone());
@@ -889,25 +902,45 @@ impl SshProfile {
     }
 
     pub fn sftp_command_args(&self) -> Vec<String> {
-        let mut args = self.connection_options();
+        self.sftp_args(true)
+    }
+
+    /// The native browser speaks SFTP directly over the ssh subsystem.
+    pub fn native_sftp_args(&self) -> Vec<String> {
+        self.sftp_args(false)
+    }
+
+    fn sftp_args(&self, interactive: bool) -> Vec<String> {
+        let mut args = self.connection_options(false);
         if self.use_ssh_config {
             args.push("--".into());
             args.push(self.id.clone());
             return args;
         }
         if !self.inherit_ssh_port {
-            args.extend(["-P".into(), self.port.to_string()]);
+            args.extend([
+                if interactive { "-P" } else { "-p" }.into(),
+                self.port.to_string(),
+            ]);
         }
         if let Some(identity_file) = &self.identity_file {
             args.push("-i".into());
             args.push(identity_file.to_string_lossy().into_owned());
         }
         args.push("--".into());
-        args.push(self.destination());
+        let destination = if interactive && self.host.contains(':') && !self.host.starts_with('[') {
+            let host = format!("[{}]", self.host);
+            self.user
+                .as_ref()
+                .map_or_else(|| host.clone(), |user| format!("{user}@{host}"))
+        } else {
+            self.destination()
+        };
+        args.push(destination);
         args
     }
 
-    fn connection_options(&self) -> Vec<String> {
+    fn connection_options(&self, forward_ports: bool) -> Vec<String> {
         let mut args = Vec::new();
         if self.keepalive_seconds > 0 {
             args.extend([
@@ -916,6 +949,9 @@ impl SshProfile {
                 "-o".into(),
                 "ServerAliveCountMax=3".into(),
             ]);
+        }
+        if !forward_ports {
+            return args;
         }
         for forward in &self.port_forwards {
             args.push(match forward.direction {
@@ -1296,6 +1332,30 @@ mod tests {
     }
 
     #[test]
+    fn user_guide_settings_example_imports() {
+        let example = include_str!("../../../docs/user-guide.md")
+            .split_once("```json")
+            .and_then(|(_, rest)| rest.split_once("```"))
+            .expect("settings example")
+            .0;
+        let settings = AppSettings::import_json(example).expect("documented settings");
+        assert_eq!(settings.ssh_profiles.len(), 1);
+        assert_eq!(settings.workspace_templates.len(), 1);
+    }
+
+    #[test]
+    fn invalid_process_configuration_is_rejected_before_launch() {
+        for json in [
+            r#"{"default_profile":" "}"#,
+            r#"{"shell_arguments":["a\u0000b"]}"#,
+            r#"{"shell_environment":{"A":"\u0000"}}"#,
+        ] {
+            let settings: AppSettings = serde_json::from_str(json).expect("valid settings JSON");
+            assert!(settings.validate().is_err());
+        }
+    }
+
+    #[test]
     fn defaults_have_valid_key_bindings() {
         AppSettings::default()
             .validate()
@@ -1359,9 +1419,9 @@ mod tests {
             .expect("SSH process");
             assert_eq!(result, "muxt-profile-ok");
             let mut args = vec!["-F".into(), root.to_string_lossy().into_owned()];
-            args.extend(profile.sftp_command_args());
+            args.extend(profile.native_sftp_args());
             crate::sftp::run_sftp_batch(
-                Path::new("sftp"),
+                Path::new("ssh"),
                 &args,
                 &[crate::sftp::SftpOperation::List(
                     crate::sftp::RemotePath::parse("/").expect("root path"),
@@ -1612,7 +1672,13 @@ mod tests {
         profile.validate().expect("SSH profile should be valid");
         let arguments = profile.command_args();
         assert!(arguments.windows(2).any(|pair| pair == ["-t", "--"]));
-        assert!(!profile.sftp_command_args().iter().any(|arg| arg == "-t"));
+        for args in [profile.sftp_command_args(), profile.native_sftp_args()] {
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| matches!(arg.as_str(), "-t" | "-L" | "-R"))
+            );
+        }
         assert!(
             arguments
                 .windows(2)

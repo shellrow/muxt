@@ -187,7 +187,7 @@ pub enum LocalOperation {
         from: std::path::PathBuf,
         to: std::path::PathBuf,
     },
-    Delete(Vec<std::path::PathBuf>),
+    Delete(Vec<(std::path::PathBuf, bool)>),
 }
 pub fn local_child(parent: &std::path::Path, name: &str) -> anyhow::Result<std::path::PathBuf> {
     let mut components = std::path::Path::new(name).components();
@@ -235,13 +235,18 @@ impl LocalOperation {
             }
             Self::Delete(paths) => {
                 anyhow::ensure!(!paths.is_empty(), "No items selected");
-                for path in &paths {
+                for (path, directory) in &paths {
                     anyhow::ensure!(
                         path.file_name().is_some() && path.parent().is_some(),
                         "Cannot delete a filesystem root"
                     );
-                    std::fs::symlink_metadata(path)
+                    let metadata = std::fs::symlink_metadata(path)
                         .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+                    anyhow::ensure!(
+                        (metadata.is_dir() && !metadata.is_symlink()) == *directory,
+                        "Item type changed since selection: {}",
+                        path.display()
+                    );
                     anyhow::ensure!(
                         !path
                             .components()
@@ -249,9 +254,12 @@ impl LocalOperation {
                         "Deletion path contains traversal"
                     );
                 }
-                for path in paths {
+                for (path, directory) in paths {
                     let result = (|| -> std::io::Result<()> {
                         let metadata = std::fs::symlink_metadata(&path)?;
+                        if (metadata.is_dir() && !metadata.is_symlink()) != directory {
+                            return Err(std::io::Error::other("Item type changed before deletion"));
+                        }
                         #[cfg(windows)]
                         {
                             use std::os::windows::fs::FileTypeExt;
@@ -339,19 +347,19 @@ mod tests {
         };
         let link = root.path().join("junction");
         create_junction(&link, &target);
-        LocalOperation::Delete(vec![link.clone()])
+        LocalOperation::Delete(vec![(link.clone(), false)])
             .run()
             .expect("delete junction");
         assert!(std::fs::symlink_metadata(&link).is_err());
         create_junction(&link, &root.path().join("missing"));
-        LocalOperation::Delete(vec![link.clone()])
+        LocalOperation::Delete(vec![(link.clone(), false)])
             .run()
             .expect("delete dangling junction");
         assert!(std::fs::symlink_metadata(&link).is_err());
         let folder = root.path().join("folder");
         std::fs::create_dir(&folder).expect("folder");
         create_junction(&folder.join("nested-link"), &target);
-        LocalOperation::Delete(vec![folder.clone()])
+        LocalOperation::Delete(vec![(folder.clone(), true)])
             .run()
             .expect("delete folder containing junction");
         assert!(!folder.exists());
@@ -394,7 +402,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), folder.join("link")).expect("link");
         let file = root.path().join("other");
         std::fs::write(&file, "remove").expect("file");
-        LocalOperation::Delete(vec![folder.clone(), file.clone()])
+        LocalOperation::Delete(vec![(folder.clone(), true), (file.clone(), false)])
             .run()
             .expect("delete selection");
         assert!(!folder.exists());
@@ -475,6 +483,22 @@ mod tests {
         assert_eq!(view.history_target(false).as_deref(), Some("/home"));
     }
     #[test]
+    fn deletion_cannot_expand_a_confirmed_file_into_a_directory_tree() {
+        let root = tempfile::tempdir().expect("fixture");
+        let path = root.path().join("replaced");
+        let file = root.path().join("file");
+        std::fs::create_dir(&path).expect("directory");
+        std::fs::write(path.join("keep"), "keep").expect("contents");
+        std::fs::write(&file, "untouched").expect("file");
+        assert!(
+            LocalOperation::Delete(vec![(file.clone(), false), (path.clone(), false)])
+                .run()
+                .is_err()
+        );
+        assert!(file.exists() && path.join("keep").exists());
+    }
+
+    #[test]
     fn local_operations_validate_names_preserve_conflicts_and_delete_recursively() {
         let root = tempfile::tempdir().expect("root");
         for name in [
@@ -516,11 +540,11 @@ mod tests {
         }
         .run()
         .expect("rename");
-        LocalOperation::Delete(vec![renamed.clone()])
+        LocalOperation::Delete(vec![(renamed.clone(), false)])
             .run()
             .expect("delete");
         assert!(!renamed.exists());
-        LocalOperation::Delete(vec![folder.clone()])
+        LocalOperation::Delete(vec![(folder.clone(), true)])
             .run()
             .expect("recursive delete");
         assert!(!folder.exists());

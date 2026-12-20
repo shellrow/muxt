@@ -99,6 +99,7 @@ pub struct SftpEntry {
 pub struct SftpBrowserState {
     pub profile_id: String,
     pub profile_label: String,
+    pub connection_args: Vec<String>,
     pub local_path: PathBuf,
     pub remote_path: RemotePath,
     pub home_resolved: bool,
@@ -125,6 +126,7 @@ impl SftpBrowserState {
         Ok(Self {
             profile_id,
             profile_label,
+            connection_args: Vec::new(),
             local_path: local_path.canonicalize()?,
             remote_path: RemotePath::parse("/")?,
             home_resolved: false,
@@ -141,6 +143,11 @@ impl SftpBrowserState {
             error: None,
             transfers: SftpTransferQueue::default(),
         })
+    }
+
+    // A profile can be edited in another window while operations are queued.
+    pub fn matches_profile(&self, profile: &crate::settings::SshProfile) -> bool {
+        self.profile_id == profile.id && self.connection_args == profile.native_sftp_args()
     }
 
     pub fn set_listing(&mut self, source: &str) {
@@ -322,7 +329,7 @@ pub enum SftpOperation {
     List(RemotePath),
     CreateDirectory(RemotePath),
     Rename { from: RemotePath, to: RemotePath },
-    DeleteItems(Vec<RemotePath>),
+    DeleteItems(Vec<(RemotePath, bool)>),
     Upload { local: PathBuf, remote: RemotePath },
     Download { remote: RemotePath, local: PathBuf },
     UploadDirectory { local: PathBuf, remote: RemotePath },
@@ -613,16 +620,14 @@ fn run_protocol(
                 .ok_or_else(|| anyhow::anyhow!("missing direct SFTP server"))?,
         )
     } else {
-        let ssh = if program.components().count() > 1 {
-            program.with_file_name(if cfg!(windows) { "ssh.exe" } else { "ssh" })
-        } else {
-            PathBuf::from("ssh")
-        };
-        let mut command = Command::new(ssh);
-        command.args(["-oBatchMode=yes", "-s"]);
-        for argument in arguments {
-            command.arg(if argument == "-P" { "-p" } else { argument });
-        }
+        let mut command = Command::new(program);
+        command.args([
+            "-oBatchMode=yes",
+            "-oStrictHostKeyChecking=yes",
+            "-oClearAllForwardings=yes",
+            "-s",
+        ]);
+        command.args(arguments);
         command.arg("sftp");
         command
     };
@@ -684,6 +689,14 @@ fn run_protocol(
             Ok(result) => {
                 anyhow::ensure!(!cancelled.load(Ordering::Acquire), "SFTP batch cancelled");
                 return result.map_err(|error| {
+                    // The protocol pipe can close before the stderr reader reports
+                    // the SSH failure. Never wait indefinitely for inherited pipes.
+                    if error_output.is_none() {
+                        error_output = errors
+                            .recv_timeout(Duration::from_millis(100))
+                            .ok()
+                            .and_then(Result::ok);
+                    }
                     let detail = error_output
                         .as_ref()
                         .map(|bytes| {
@@ -711,7 +724,9 @@ pub fn open_download_file(path: &Path) -> anyhow::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -1511,7 +1526,7 @@ mod tests {
             return;
         };
         let result = run_sftp_batch(
-            Path::new("sftp"),
+            Path::new("ssh"),
             &["-D".into(), server.into()],
             &[SftpOperation::ListHome],
             Duration::from_secs(5),
@@ -1577,11 +1592,11 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let result = run_sftp_operation_cancellable(
-                Path::new("sftp"),
+                Path::new("ssh"),
                 &[
                     "-F".into(),
                     "NUL".into(),
-                    "-P".into(),
+                    "-p".into(),
                     port.to_string(),
                     "127.0.0.1".into(),
                 ],
@@ -1630,9 +1645,30 @@ mod tests {
     #[ignore = "requires the isolated SSH harness configuration"]
     fn native_sftp_over_ephemeral_ssh() {
         let config = std::env::var("MUXT_TEST_SSH_CONFIG").expect("isolated SSH configuration");
+        let root = tempfile::tempdir().expect("isolated trust store");
+        let known_hosts = root.path().join("known_hosts");
+        let unknown = vec![
+            "-F".into(),
+            config.clone(),
+            "-oProxyJump=none".into(),
+            format!("-oUserKnownHostsFile={}", known_hosts.display()),
+            "-oGlobalKnownHostsFile=none".into(),
+            "target".into(),
+        ];
+        // The harness sets accept-new. Native browsing must still require prior trust.
+        assert!(
+            run_sftp_batch(
+                Path::new("ssh"),
+                &unknown,
+                &[SftpOperation::List(RemotePath::parse("/").unwrap())],
+                Duration::from_secs(10),
+            )
+            .is_err()
+        );
+        assert!(!known_hosts.exists());
         let args = vec!["-F".into(), config, "target".into()];
         let listing = run_sftp_batch(
-            Path::new("sftp"),
+            Path::new("ssh"),
             &args,
             &[SftpOperation::List(RemotePath::parse("/").unwrap())],
             Duration::from_secs(10),
@@ -1652,7 +1688,7 @@ mod tests {
         let args = vec!["-F".into(), config, "target".into()];
         let run = |operation: SftpOperation, decision| {
             run_sftp_operation_cancellable(
-                Path::new("sftp"),
+                Path::new("ssh"),
                 &args,
                 &operation,
                 decision,
@@ -1742,7 +1778,7 @@ mod tests {
         assert!(downloaded_tree.join("empty").is_dir());
         assert_eq!(fs::read(downloaded_tree.join(".hidden")).unwrap(), payload);
         run(
-            SftpOperation::DeleteItems(vec![remote]),
+            SftpOperation::DeleteItems(vec![(remote, true)]),
             TransferDecision::Rename,
         )
         .unwrap();
@@ -1764,7 +1800,7 @@ mod tests {
         fs::write(&remote_path, b"original").unwrap();
         let args = vec!["-D".into(), server.into()];
         let listing = run_sftp_batch(
-            Path::new("sftp"),
+            Path::new("ssh"),
             &args,
             &[SftpOperation::List(
                 RemotePath::parse(root.to_str().unwrap()).unwrap(),
@@ -1783,7 +1819,7 @@ mod tests {
         let remote = RemotePath::parse(target.to_str().unwrap()).unwrap();
         for decision in [TransferDecision::Rename, TransferDecision::Resume] {
             let result = run_sftp_operation_cancellable(
-                Path::new("sftp"),
+                Path::new("ssh"),
                 &args,
                 &SftpOperation::Upload {
                     local: local.clone(),
@@ -1798,7 +1834,7 @@ mod tests {
         }
         fs::write(&target, b"new").unwrap();
         run_sftp_operation_cancellable(
-            Path::new("sftp"),
+            Path::new("ssh"),
             &args,
             &SftpOperation::Upload { local, remote },
             TransferDecision::Resume,
@@ -1841,7 +1877,7 @@ mod tests {
         let remote = RemotePath::parse(destination.to_str().unwrap()).unwrap();
         let arguments = vec!["-D".into(), server.into()];
         run_sftp_batch(
-            Path::new("sftp"),
+            Path::new("ssh"),
             &arguments,
             &[
                 SftpOperation::Upload {
@@ -1852,7 +1888,7 @@ mod tests {
                     local: downloaded.clone(),
                     remote: remote.clone(),
                 },
-                SftpOperation::DeleteItems(vec![remote]),
+                SftpOperation::DeleteItems(vec![(remote, false)]),
             ],
             Duration::from_secs(10),
         )

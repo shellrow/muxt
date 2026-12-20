@@ -1,3 +1,4 @@
+use super::workspace_storage::settings_path;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -233,12 +234,7 @@ impl TerminalWorkspace {
             );
             *stored = profile;
         } else {
-            let base = profile.id.clone();
-            let mut suffix = 2;
-            while self.ssh_profiles.iter().any(|p| p.id == profile.id) {
-                profile.id = format!("{base}-{suffix}");
-                suffix += 1;
-            }
+            assign_unique_profile_id(&mut profile, &self.ssh_profiles);
             settings.ssh_profiles.push(profile);
         }
         settings.validate()?;

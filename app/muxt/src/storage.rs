@@ -24,6 +24,35 @@ pub fn windows_reserved_name(name: &str) -> bool {
         })
 }
 
+/// Staged data may contain private files even in a shared destination directory.
+pub fn staging_directory(parent: &Path, prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.prefix(prefix).tempdir_in(parent)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn transfer_staging_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().expect("fixture");
+    let stage = staging_directory(root.path(), ".muxt-transfer-").expect("staging directory");
+    assert_eq!(
+        stage
+            .path()
+            .metadata()
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o077,
+        0
+    );
+}
+
 /// Bound allocation before parsing files that may have been edited or imported.
 pub fn read_bounded(path: &Path) -> anyhow::Result<Vec<u8>> {
     let mut options = fs::OpenOptions::new();

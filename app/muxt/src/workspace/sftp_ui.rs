@@ -1,6 +1,9 @@
 //! Dense, keyboard-accessible dual-pane SFTP explorer.
+use super::menus::anchored_context_menu;
 use super::sftp_explorer::{Explorer, Side, modified_label};
+use super::sftp_transfers::{format_bytes, transfer_decision_label};
 use super::*;
+use crate::sftp::{SftpSort, TransferState};
 use gpui::{ScrollStrategy, UniformListScrollHandle, uniform_list};
 
 #[derive(Clone)]
@@ -1667,6 +1670,7 @@ impl TerminalWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sftp::TransferDecision;
     use gpui::{Modifiers, TestAppContext};
 
     #[gpui::test]

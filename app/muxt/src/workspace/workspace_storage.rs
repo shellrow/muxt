@@ -1,7 +1,10 @@
 //! Workspace paths, ownership, validation, migration, and atomic storage.
+use super::layout::stack_contains_tab;
 use super::*;
+use fs2::FileExt as _;
+use std::fs::OpenOptions;
 
-pub(super) fn workspace_snapshot_path() -> anyhow::Result<PathBuf> {
+pub(crate) fn workspace_snapshot_path() -> anyhow::Result<PathBuf> {
     let state_directory = platform_state_directory()?;
     fs::create_dir_all(&state_directory)?;
     Ok(state_directory.join(WORKSPACE_SNAPSHOT_FILE))
@@ -67,6 +70,29 @@ pub(super) fn unique_workspace_id(label: &str, existing: &[NamedWorkspace]) -> S
         suffix += 1;
     }
     candidate
+}
+
+pub(super) fn available_workspace_path(
+    label: &str,
+    existing: &[NamedWorkspace],
+) -> anyhow::Result<(String, PathBuf)> {
+    let base = unique_workspace_id(label, existing);
+    let mut candidate = base.clone();
+    // Orphans can remain after a settings conflict or a failed directory sync.
+    // This is a name hint only. The write still requires exclusive creation.
+    for suffix in 2..=10_000 {
+        let path = named_workspace_snapshot_path(&candidate)?;
+        if !existing
+            .iter()
+            .any(|item| item.id.eq_ignore_ascii_case(&candidate))
+            && !path.try_exists()?
+            && !path.with_extension("json.backup").try_exists()?
+        {
+            return Ok((candidate, path));
+        }
+        candidate = format!("{base}-{suffix}");
+    }
+    anyhow::bail!("no unused workspace name is available")
 }
 
 pub(super) fn unix_timestamp_ms() -> u128 {
@@ -167,17 +193,39 @@ pub(super) fn platform_state_directory() -> anyhow::Result<PathBuf> {
         return isolated_state_directory(directory);
     }
 
+    #[cfg(test)]
+    {
+        // GPUI tests construct real workspaces, including loggers and autosave.
+        thread_local! {
+            static STATE: tempfile::TempDir = tempfile::tempdir().expect("isolated test state");
+        }
+        Ok(STATE.with(|state| state.path().to_owned()))
+    }
+    #[cfg(not(test))]
+    default_state_directory()
+}
+
+#[cfg(not(test))]
+fn default_state_directory() -> anyhow::Result<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         let root = std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("APPDATA"))
             .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA and APPDATA are not set"))?;
+        anyhow::ensure!(
+            Path::new(&root).is_absolute(),
+            "AppData must be an absolute path"
+        );
         Ok(PathBuf::from(root).join("muxt"))
     }
 
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+        anyhow::ensure!(
+            Path::new(&home).is_absolute(),
+            "HOME must be an absolute path"
+        );
         Ok(PathBuf::from(home)
             .join("Library")
             .join("Application Support")
@@ -250,14 +298,42 @@ mod linux_path_tests {
     }
 }
 
+/// Reserve the snapshot before adding it to the settings index. A stale index
+/// must never allow replacement of another window's data or an orphaned file.
+pub(super) fn create_workspace_snapshot(
+    path: &Path,
+    snapshot: &TerminalWorkspaceSnapshot,
+) -> anyhow::Result<WorkspaceLock> {
+    let lock = acquire_workspace_lock(path)?;
+    anyhow::ensure!(
+        !path.with_extension("json.backup").try_exists()?,
+        "workspace backup already exists"
+    );
+    validate_workspace_snapshot(snapshot)?;
+    let bytes = serde_json::to_vec_pretty(snapshot)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= storage::MAX_STATE_BYTES,
+        "workspace exceeds the 8 MiB limit"
+    );
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing workspace directory"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(&bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(path)?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok(lock)
+}
+
 pub(super) fn write_workspace_snapshot_to(
     path: &Path,
     snapshot: &TerminalWorkspaceSnapshot,
 ) -> anyhow::Result<()> {
     validate_workspace_snapshot(snapshot)?;
     let bytes = serde_json::to_vec_pretty(snapshot)?;
-    atomic_replace_workspace_file(path, &bytes, |temporary, bytes| {
-        let mut file = fs::File::create(temporary)?;
+    atomic_replace_workspace_file(path, &bytes, |file, bytes| {
         file.write_all(bytes)?;
         file.sync_all()
     })
@@ -266,7 +342,7 @@ pub(super) fn write_workspace_snapshot_to(
 pub(super) fn atomic_replace_workspace_file(
     path: &Path,
     bytes: &[u8],
-    write_temporary: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+    write_temporary: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         bytes.len() as u64 <= storage::MAX_STATE_BYTES,
@@ -276,8 +352,8 @@ pub(super) fn atomic_replace_workspace_file(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let temporary = tempfile::NamedTempFile::new_in(parent)?;
-    write_temporary(temporary.path(), bytes)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    write_temporary(temporary.as_file_mut(), bytes)?;
     temporary.persist(path)?;
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
@@ -335,7 +411,7 @@ pub(super) fn validate_workspace_snapshot(
     );
 
     let mut layout_tabs = Vec::new();
-    collect_layout_tab_ids(snapshot.layout.root(), &mut layout_tabs);
+    collect_layout_tab_ids(snapshot.layout.root(), &mut layout_tabs)?;
     let layout_tab_set = layout_tabs
         .iter()
         .map(String::as_str)
@@ -415,16 +491,21 @@ pub(super) fn validate_workspace_snapshot(
     Ok(())
 }
 
-pub(super) fn collect_layout_tab_ids(node: &DockNode, ids: &mut Vec<String>) {
+fn collect_layout_tab_ids(node: &DockNode, ids: &mut Vec<String>) -> anyhow::Result<()> {
     match node {
         DockNode::Split { first, second, .. } => {
-            collect_layout_tab_ids(first, ids);
-            collect_layout_tab_ids(second, ids);
+            collect_layout_tab_ids(first, ids)?;
+            collect_layout_tab_ids(second, ids)?;
         }
         DockNode::Tabs(tabs) => {
+            anyhow::ensure!(
+                tabs.active().is_some(),
+                "workspace contains an empty stack or invalid active tab"
+            );
             ids.extend(tabs.tabs().iter().map(|tab| tab.id().to_string()));
         }
     }
+    Ok(())
 }
 
 pub(super) fn current_working_directory() -> Option<PathBuf> {

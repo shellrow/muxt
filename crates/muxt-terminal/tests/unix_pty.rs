@@ -187,16 +187,19 @@ fn unix_pty_unicode_cwd_resize_restart_and_graceful_close() {
         || {},
     ).expect("shell starts");
     let initial = wait_for_output(&mut session, "READY");
+    assert!(session.child_process_id().is_some());
     assert!(initial.contains(fixture.to_str().expect("UTF-8 fixture")));
     assert!(initial.contains("日本語 😀 e\u{301}"));
     assert!(initial.contains("24 80"));
     session.resize(100, 30).expect("resize");
     session.restart().expect("restart");
     let restarted = wait_for_output(&mut session, "READY");
+    assert!(session.child_process_id().is_some());
     assert!(restarted.contains("30 100"));
     assert!(restarted.contains("日本語 😀 e\u{301}"));
     session.write("入力\n".as_bytes()).expect("Unicode input");
     let (output, status) = collect_output_until_exit(&mut session);
+    assert_eq!(session.child_process_id(), None);
     assert_eq!(status, 0);
     assert!(String::from_utf8_lossy(&output).contains("received:入力"));
     drop(session);
