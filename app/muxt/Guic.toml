@@ -29,6 +29,19 @@ category = "DeveloperTool"
 license-file = "../../LICENSE"
 long-description = "A native terminal workspace with tabs, split panes, local terminals, SSH, and SFTP."
 
+[platform.windows.build.windows-resources]
+icon = "../../packaging/icon.ico"
+# GPUI already embeds the application manifest.
+use-dependency-manifest = true
+company-name = "Foctal"
+
+[platform.windows.bundle]
+# MSIX uses the first image, while WiX selects the ICO.
+icons = ["../../packaging/icon.png", "../../packaging/icon.ico"]
+
+[platform.windows.backend.cargo-packager]
+nsis-installer-icon = "../../packaging/icon.ico"
+
 [platform.linux.backend.cargo-packager]
 # Build on the oldest supported distribution and verify the installed package.
 deb-depends = ["libc6", "libgcc-s1", "libstdc++6", "libasound2 | libasound2t64", "libfontconfig1", "libxkbcommon0", "libxkbcommon-x11-0", "libxcb1", "libx11-xcb1", "libwayland-client0", "libegl1", "libvulkan1", "openssh-client"]
