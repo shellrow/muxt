@@ -40,6 +40,9 @@ gpui_platform = { package = "guic-gpui-platform", version = "=0.7.0", features =
 gpui_platform = { package = "guic-gpui-platform", version = "=0.7.0" }
 windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
+[target.'cfg(windows)'.build-dependencies]
+guic-build = "0.1.0"
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 
